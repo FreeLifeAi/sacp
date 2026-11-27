@@ -365,7 +365,24 @@ export function keccak256Hex(input) {
 }
 
 export function encodeUint256Word(nBigOrNum) {
-  const v = typeof nBigOrNum === "bigint" ? nBigOrNum : BigInt(nBigOrNum);
+  let v;
+  if (typeof nBigOrNum === "bigint") {
+    v = nBigOrNum;
+  } else if (typeof nBigOrNum === "number") {
+    if (!Number.isSafeInteger(nBigOrNum) || Object.is(nBigOrNum, -0)) {
+      throw new TypeError(
+        `EIP-712 uint256 number must be a safe integer (got ${String(nBigOrNum)}); pass BigInt or decimal string`
+      );
+    }
+    v = BigInt(nBigOrNum);
+  } else if (typeof nBigOrNum === "string") {
+    if (!/^[0-9]+$/.test(nBigOrNum)) {
+      throw new TypeError(`EIP-712 uint256 string must be a base-10 unsigned integer (got '${nBigOrNum}')`);
+    }
+    v = BigInt(nBigOrNum);
+  } else {
+    throw new TypeError(`EIP-712 uint256 requires bigint, safe integer, or decimal string (got ${typeof nBigOrNum})`);
+  }
   if (v < 0n || v > MAX_UINT256) {
     throw new RangeError(`EIP-712 uint256 value out of bounds [0, 2^256-1]: ${v.toString()}`);
   }
@@ -478,6 +495,20 @@ export function computeEip712InvocationDigest({
   if (typeof nonce !== "string" || nonce.length === 0) {
     throw new Error("computeEip712InvocationDigest requires a non-empty string nonce");
   }
+  if (typeof resource !== "string" || typeof action !== "string" || typeof toolName !== "string") {
+    throw new TypeError("computeEip712InvocationDigest requires string resource, action, and toolName");
+  }
+  if (typeof verifyingContract !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(verifyingContract)) {
+    throw new TypeError(
+      `EIP-712 verifyingContract must be a 0x-prefixed 20-byte hex address (got '${String(verifyingContract)}')`
+    );
+  }
+  if (typeof inputSha256Hex !== "string" || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(inputSha256Hex)) {
+    throw new TypeError("EIP-712 inputSha256 must be an exact 32-byte (64-hex-char) digest");
+  }
+  if (typeof outputSha256Hex !== "string" || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(outputSha256Hex)) {
+    throw new TypeError("EIP-712 outputSha256 must be an exact 32-byte (64-hex-char) digest");
+  }
   const effectiveSpendAmount = spendAmount !== undefined ? spendAmount : spendAttoFil;
   if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
     throw new Error(`Unsupported spendAsset '${String(spendAsset)}'`);
@@ -486,9 +517,8 @@ export function computeEip712InvocationDigest({
   const domainTypeHash = keccak256Bytes(
     "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
   );
-  const contractClean = verifyingContract.replace(/^0x/i, "").padStart(40, "0");
   const contractWord = new Uint8Array(32);
-  contractWord.set(Buffer.from(contractClean, "hex"), 12);
+  contractWord.set(Buffer.from(verifyingContract.slice(2), "hex"), 12);
 
   const domainSeparator = keccak256Bytes(concatBytes([
     domainTypeHash,
@@ -501,11 +531,8 @@ export function computeEip712InvocationDigest({
   const invocationTypeHash = keccak256Bytes(
     "AgentInvocation(string tokenDigest,string nonce,string resource,string action,string toolName,string spendAsset,uint256 spendAmount,bytes32 inputSha256,bytes32 outputSha256,uint256 expiresAtUnix)"
   );
-  const inputBytes32 = Buffer.from(String(inputSha256Hex).replace(/^0x/i, "").padStart(64, "0"), "hex");
-  const outputBytes32 = Buffer.from(String(outputSha256Hex).replace(/^0x/i, "").padStart(64, "0"), "hex");
-  if (inputBytes32.length !== 32 || outputBytes32.length !== 32) {
-    throw new Error("EIP-712 inputSha256 and outputSha256 must be 32-byte digests");
-  }
+  const inputBytes32 = Buffer.from(inputSha256Hex.replace(/^0x/i, ""), "hex");
+  const outputBytes32 = Buffer.from(outputSha256Hex.replace(/^0x/i, ""), "hex");
 
   const structHash = keccak256Bytes(concatBytes([
     invocationTypeHash,
@@ -954,6 +981,7 @@ export function createUcanExecutionReceipt({
   invocation,
   executorEd25519Signer,
   delegatorWebAuthnP256Signer = null,
+  webauthnFlags = 0x05,
   validFrom = "2026-01-01T00:00:00Z",
   validUntil = "2028-01-01T00:00:00Z"
 }) {
@@ -998,7 +1026,8 @@ export function createUcanExecutionReceipt({
   const webauthnAssertion = delegatorWebAuthnP256Signer
     ? signWebAuthnAssertion({
         p256Signer: delegatorWebAuthnP256Signer,
-        challengeBytes: eip712.eip712DigestBytes
+        challengeBytes: eip712.eip712DigestBytes,
+        flags: webauthnFlags
       })
     : null;
   const webauthnAssertionSha256 = computeWebAuthnAssertionSha256(webauthnAssertion);
@@ -1068,19 +1097,47 @@ export function createUcanExecutionReceipt({
   };
 }
 
+function doesCapabilityCoverInvocation(cap, { resource, action, toolName, spendAsset }) {
+  if (!cap || !checkResourceScopeMatch(cap.with, resource)) {
+    return { match: false, reason: "invocation_outside_granted_resource_or_action" };
+  }
+  if (cap.can !== "*" && cap.can !== action) {
+    return { match: false, reason: "invocation_outside_granted_resource_or_action" };
+  }
+  const allowedTools = cap.nb?.allowedTools;
+  if (Array.isArray(allowedTools) && !allowedTools.includes(toolName)) {
+    return { match: false, reason: "unauthorized_tool_invocation" };
+  }
+  const capSpend = extractCapabilitySpendPolicy(cap.nb || {});
+  if (capSpend.invalid) {
+    return { match: false, reason: capSpend.reason };
+  }
+  if (capSpend.spendAsset && capSpend.spendAsset !== spendAsset) {
+    return { match: false, reason: "spend_asset_mismatch" };
+  }
+  return { match: true, capSpend };
+}
+
 /**
- * Stateful in-process replay-nonce and cumulative capability budget ledger.
- * Prevents multi-receipt overspend against leaf or ancestor proof tokens and blocks replayed nonces.
+ * Stateful in-process replay-nonce and capability-path-scoped cumulative budget ledger.
+ * Tracks spend per `(tokenDigest, capIndex, spendAsset)` along the authorizing leaf-to-root
+ * capability attenuation path so narrower tool-specific capabilities (`nb.allowedTools`) cannot
+ * borrow a sibling tool's larger cap, while still enforcing shared parent capability ceilings.
  */
 export class ExecutionBudgetLedger {
   constructor() {
     this.usedNonces = new Set();
     this.usedDigests = new Set();
     this.cumulativeSpend = new Map();
+    this.cumulativeCapSpend = new Map();
   }
 
   getCumulativeSpend(tokenDigest, spendAsset = "attoFIL") {
     return this.cumulativeSpend.get(`${tokenDigest}:${spendAsset}`) ?? 0n;
+  }
+
+  getCumulativeCapabilitySpend(tokenDigest, capIndex, spendAsset = "attoFIL") {
+    return this.cumulativeCapSpend.get(`${tokenDigest}:cap:${capIndex}:${spendAsset}`) ?? 0n;
   }
 
   _checkAndCommitVerifiedInvocation({
@@ -1089,57 +1146,104 @@ export class ExecutionBudgetLedger {
     eip712DigestHex,
     spendAsset,
     spendAmountBig,
-    verifiedDagNodes,
+    leafNode,
     invocationResource,
-    invocationAction
+    invocationAction,
+    invocationToolName
   }) {
     const nonceKey = `${executorDid}:${invocationNonce}`;
     if (!invocationNonce || this.usedNonces.has(nonceKey) || this.usedDigests.has(eip712DigestHex)) {
       return { ok: false, reason: "replay_invocation_nonce_detected" };
     }
 
-    // Check cumulative spend against every token in the verified proof DAG that bounds this invocation
-    const updates = [];
-    const seenDigests = new Set();
-    for (const node of verifiedDagNodes) {
-      if (seenDigests.has(node.prototype_token_digest)) continue;
-      seenDigests.add(node.prototype_token_digest);
+    const invSpec = {
+      resource: invocationResource,
+      action: invocationAction,
+      toolName: invocationToolName,
+      spendAsset
+    };
 
-      const matchingCaps = (node.payload.att || []).filter(c =>
-        checkResourceScopeMatch(c.with, invocationResource) &&
-        (c.can === "*" || c.can === invocationAction)
-      );
-      let maxCapForToken = null;
-      for (const cap of matchingCaps) {
-        const pol = extractCapabilitySpendPolicy(cap.nb || {});
-        if (!pol.invalid && pol.constrained && pol.spendAsset === spendAsset) {
-          if (maxCapForToken === null || pol.maxAmount > maxCapForToken) {
-            maxCapForToken = pol.maxAmount;
-          }
-        }
+    const findAuthorizingCapPath = (node, capIdx) => {
+      const cap = (node.payload.att || [])[capIdx];
+      const cov = doesCapabilityCoverInvocation(cap, invSpec);
+      if (!cov.match) {
+        return { ok: false, reason: cov.reason };
       }
-      const key = `${node.prototype_token_digest}:${spendAsset}`;
-      const prev = this.cumulativeSpend.get(key) ?? 0n;
-      const next = prev + spendAmountBig;
-      if (maxCapForToken !== null && next > maxCapForToken) {
+      const capKey = `${node.prototype_token_digest}:cap:${capIdx}:${spendAsset}`;
+      const prevCapSpend = this.cumulativeCapSpend.get(capKey) ?? 0n;
+      const nextCapSpend = prevCapSpend + spendAmountBig;
+      if (cov.capSpend.constrained && nextCapSpend > cov.capSpend.maxAmount) {
         return {
           ok: false,
           reason: "cumulative_budget_cap_exceeded",
           tokenDigest: node.prototype_token_digest,
+          capIndex: capIdx,
           spendAsset,
-          attemptedCumulativeSpend: next.toString(),
-          maxAllowedSpend: maxCapForToken.toString()
+          attemptedCumulativeSpend: nextCapSpend.toString(),
+          maxAllowedSpend: cov.capSpend.maxAmount.toString()
         };
       }
-      updates.push([key, next]);
+
+      const selfEntry = {
+        tokenDigest: node.prototype_token_digest,
+        capIdx,
+        capKey,
+        nextCapSpend
+      };
+      const parents = Array.isArray(node.verifiedParents) ? node.verifiedParents : [];
+      if (parents.length === 0) {
+        return { ok: true, path: [selfEntry] };
+      }
+
+      let lastBudgetFail = null;
+      for (const parNode of parents) {
+        const pAtt = parNode.payload.att || [];
+        for (let pIdx = 0; pIdx < pAtt.length; pIdx++) {
+          if (!checkCapabilityAttenuation(pAtt[pIdx], cap).ok) continue;
+          const sub = findAuthorizingCapPath(parNode, pIdx);
+          if (sub.ok) {
+            return { ok: true, path: [selfEntry, ...sub.path] };
+          }
+          if (sub.reason === "cumulative_budget_cap_exceeded") {
+            lastBudgetFail = sub;
+          }
+        }
+      }
+      return lastBudgetFail || { ok: false, reason: "no_authorizing_parent_capability_path" };
+    };
+
+    const leafAtt = leafNode.payload.att || [];
+    let chosenPath = null;
+    let lastBudgetError = null;
+    for (let i = 0; i < leafAtt.length; i++) {
+      const cov = doesCapabilityCoverInvocation(leafAtt[i], invSpec);
+      if (!cov.match) continue;
+      const candidate = findAuthorizingCapPath(leafNode, i);
+      if (candidate.ok) {
+        chosenPath = candidate.path;
+        break;
+      }
+      if (candidate.reason === "cumulative_budget_cap_exceeded") {
+        lastBudgetError = candidate;
+      }
+    }
+
+    if (!chosenPath) {
+      return lastBudgetError || { ok: false, reason: "cumulative_budget_cap_exceeded" };
     }
 
     this.usedNonces.add(nonceKey);
     this.usedDigests.add(eip712DigestHex);
-    for (const [k, v] of updates) {
-      this.cumulativeSpend.set(k, v);
+    const debitedTokens = new Set();
+    for (const step of chosenPath) {
+      this.cumulativeCapSpend.set(step.capKey, step.nextCapSpend);
+      if (!debitedTokens.has(step.tokenDigest)) {
+        debitedTokens.add(step.tokenDigest);
+        const tokKey = `${step.tokenDigest}:${spendAsset}`;
+        this.cumulativeSpend.set(tokKey, (this.cumulativeSpend.get(tokKey) ?? 0n) + spendAmountBig);
+      }
     }
-    return { ok: true };
+    return { ok: true, authorizedPath: chosenPath };
   }
 
   verifyAndCommit(args) {
@@ -1155,11 +1259,18 @@ export function verifyUcanExecutionReceipt({
   expectedRpId = "sacp.freelifeai.local",
   expectedOrigin = "https://sacp.freelifeai.local",
   evalUnixSeconds = Math.floor(Date.now() / 1000),
+  requireUserVerification = false,
   budgetLedger = null
 }) {
   try {
     if (!receipt || !receipt.invocation || !receipt.eip712) {
       return { valid: false, decision: "DENY", reason: "malformed_receipt" };
+    }
+    if (typeof requireUserVerification !== "boolean") {
+      return { valid: false, decision: "DENY", reason: "invalid_require_user_verification_option" };
+    }
+    if (receipt.token_format !== undefined && receipt.token_format !== UCAN_PROTOTYPE_TOKEN_FORMAT) {
+      return { valid: false, decision: "DENY", reason: "unsupported_or_tampered_token_format" };
     }
     if (!trustedRootDid || typeof trustedRootDid !== "string") {
       return { valid: false, decision: "UNTRUSTED", reason: "missing_trusted_root_did" };
@@ -1221,6 +1332,7 @@ export function verifyUcanExecutionReceipt({
         if (node.payload.iss !== trustedRootDid || node.issPublicKeyX !== trustedDidDecoded.publicKeyX) {
           return { ok: false, reason: "untrusted_ucan_root_authority" };
         }
+        node.verifiedParents = [];
         rootNodes.push(node);
         return { ok: true };
       }
@@ -1241,6 +1353,7 @@ export function verifyUcanExecutionReceipt({
         if (!sub.ok) return sub;
         verifiedParents.push(parent);
       }
+      node.verifiedParents = verifiedParents;
 
       // Every capability on `node` must be attenuated from at least one verified parent in `prf`
       for (const cCap of node.payload.att) {
@@ -1273,6 +1386,15 @@ export function verifyUcanExecutionReceipt({
     if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
       return { valid: false, decision: "DENY", reason: "unsupported_spend_asset" };
     }
+    const assetMeta = SUPPORTED_SPEND_ASSETS[spendAsset];
+    if (
+      (inv.spend_asset_kind !== undefined && inv.spend_asset_kind !== assetMeta.kind) ||
+      (inv.spend_chain_id !== undefined && inv.spend_chain_id !== assetMeta.chainId) ||
+      (inv.spend_decimals !== undefined && inv.spend_decimals !== assetMeta.decimals) ||
+      (spendAsset !== "attoFIL" && inv.spend_atto_fil !== undefined)
+    ) {
+      return { valid: false, decision: "DENY", reason: "inconsistent_invocation_spend_metadata" };
+    }
     if (
       spendAsset === "attoFIL" &&
       inv.spend_amount !== undefined &&
@@ -1288,7 +1410,17 @@ export function verifyUcanExecutionReceipt({
       if (rawSpendStr === undefined || rawSpendStr === null || typeof rawSpendStr === "boolean") {
         return { valid: false, decision: "DENY", reason: "invalid_spend_integer" };
       }
-      spendBig = BigInt(rawSpendStr);
+      if (typeof rawSpendStr === "number" && (!Number.isSafeInteger(rawSpendStr) || Object.is(rawSpendStr, -0))) {
+        return { valid: false, decision: "DENY", reason: "invalid_spend_integer" };
+      }
+      const rawDecimalStr = String(rawSpendStr);
+      if (!/^[0-9]+$/.test(rawDecimalStr)) {
+        return { valid: false, decision: "DENY", reason: "invalid_spend_integer" };
+      }
+      spendBig = BigInt(rawDecimalStr);
+      if (rawDecimalStr !== spendBig.toString()) {
+        return { valid: false, decision: "DENY", reason: "invalid_spend_integer" };
+      }
     } catch {
       return { valid: false, decision: "DENY", reason: "invalid_spend_integer" };
     }
@@ -1348,10 +1480,18 @@ export function verifyUcanExecutionReceipt({
     if (recomputedEip712.eip712DigestHex !== receipt.eip712.digest) {
       return { valid: false, decision: "DENY", reason: "tampered_receipt_eip712_digest_mismatch" };
     }
+    if (
+      (receipt.eip712.domain_separator !== undefined && receipt.eip712.domain_separator !== recomputedEip712.domainSeparatorHex) ||
+      (receipt.eip712.struct_hash !== undefined && receipt.eip712.struct_hash !== recomputedEip712.structHashHex) ||
+      (receipt.eip712.schema_scope !== undefined && receipt.eip712.schema_scope !== recomputedEip712.schemaScope)
+    ) {
+      return { valid: false, decision: "DENY", reason: "tampered_eip712_domain_or_struct_metadata" };
+    }
 
     // 5. Extract root-signed WebAuthn policy across all roots in the proof DAG BEFORE allowing stripped passkeys!
     const rootWebAuthnShas = new Set();
     let rootRequiresWebAuthn = false;
+    let rootRequiresUv = false;
     for (const rNode of rootNodes) {
       if (Array.isArray(rNode.payload.fct)) {
         for (const f of rNode.payload.fct) {
@@ -1361,6 +1501,10 @@ export function verifyUcanExecutionReceipt({
               if (f.require_webauthn !== false) rootRequiresWebAuthn = true;
             }
             if (f.require_webauthn === true) {
+              rootRequiresWebAuthn = true;
+            }
+            if (f.require_uv === true || f.require_user_verification === true) {
+              rootRequiresUv = true;
               rootRequiresWebAuthn = true;
             }
           }
@@ -1378,7 +1522,8 @@ export function verifyUcanExecutionReceipt({
       return { valid: false, decision: "DENY", reason: "conflicting_pinned_webauthn_keys" };
     }
     const expectedWebAuthnSha = callerPinnedWebAuthnSha || rootPinnedWebAuthnSha;
-    const webauthnRequired = Boolean(expectedWebAuthnSha || rootRequiresWebAuthn);
+    const effectiveRequireUv = Boolean(requireUserVerification || rootRequiresUv);
+    const webauthnRequired = Boolean(expectedWebAuthnSha || rootRequiresWebAuthn || effectiveRequireUv);
 
     if (webauthnRequired && !receipt.webauthn_p256_assertion) {
       return { valid: false, decision: "DENY", reason: "missing_required_webauthn_assertion" };
@@ -1419,7 +1564,8 @@ export function verifyUcanExecutionReceipt({
         expectedChallengeBytes: recomputedEip712.eip712DigestBytes,
         expectedRpId,
         expectedOrigin,
-        expectedJwkSha256: expectedWebAuthnSha
+        expectedJwkSha256: expectedWebAuthnSha,
+        requireUserVerification: effectiveRequireUv
       });
       if (!wa.valid) {
         return { valid: false, decision: "DENY", reason: `tampered_webauthn_assertion:${wa.reason}` };
@@ -1427,7 +1573,7 @@ export function verifyUcanExecutionReceipt({
       webauthnVerified = true;
     }
 
-    // 8. Enforce stateful replay-nonce & cumulative budget ledger when supplied
+    // 8. Enforce stateful replay-nonce & capability-path cumulative budget ledger when supplied
     if (budgetLedger) {
       const ledgerRes = budgetLedger._checkAndCommitVerifiedInvocation({
         executorDid: receipt.executor_did,
@@ -1435,9 +1581,10 @@ export function verifyUcanExecutionReceipt({
         eip712DigestHex: recomputedEip712.eip712DigestHex,
         spendAsset,
         spendAmountBig: spendBig,
-        verifiedDagNodes: visitedNodes,
+        leafNode: leaf,
         invocationResource: inv.resource,
-        invocationAction: inv.action
+        invocationAction: inv.action,
+        invocationToolName: inv.tool_name
       });
       if (!ledgerRes.ok) {
         return { valid: false, decision: "DENY", reason: ledgerRes.reason };
@@ -1645,7 +1792,7 @@ export function generateAndWriteUcanTestVectors(outputPath = null) {
 
   const suite = {
     schema: "freelife.sacp.ucan_eip712_prototype.test_vectors.v2",
-    protocolVersion: "0.1.1",
+    protocolVersion: "0.1.2",
     tokenFormat: UCAN_PROTOTYPE_TOKEN_FORMAT,
     authenticatorFixtureType: "software_synthesized_webauthn_p256_test_assertion",
     license: "Apache-2.0",

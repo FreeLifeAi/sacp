@@ -37,7 +37,52 @@ export const DEFAULT_CAWG_ASSERTIONS = Object.freeze({
 });
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+export const SUPPORTED_COSE_CRITICAL_LABELS = Object.freeze([1, 3, 4]);
+
+/**
+ * Enforces RFC 9052 Section 3.1 COSE protected header and `crit` (label 2) rules:
+ * - `crit` (label 2) is forbidden in the unprotected header map.
+ * - If protected label `2` (`crit`) is present, it MUST be a non-empty array of unique integer
+ *   or non-empty string labels, every referenced label MUST be present in the protected header map,
+ *   and every referenced label MUST belong to this verifier's understood critical set (`1`, `3`, `4`).
+ * - If protected label `3` (`content_type`) is present, it must match an accepted CBOR content type.
+ */
+export function validateCoseProtectedHeaders(protMap, unprotectedHeader = null) {
+  if (!(protMap instanceof Map)) {
+    return { ok: false, reason: "malformed_cose_protected_header_map" };
+  }
+  if (unprotectedHeader && typeof unprotectedHeader === "object" && Object.hasOwn(unprotectedHeader, "2")) {
+    return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+  }
+  if (protMap.has(2)) {
+    const crit = protMap.get(2);
+    if (!Array.isArray(crit) || crit.length === 0) {
+      return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+    }
+    const seen = new Set();
+    for (const label of crit) {
+      const validLabelType =
+        (typeof label === "number" && Number.isSafeInteger(label)) ||
+        (typeof label === "string" && label.length > 0);
+      if (!validLabelType || seen.has(label) || !protMap.has(label)) {
+        return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+      }
+      if (label !== 1 && label !== 3 && label !== 4) {
+        return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+      }
+      seen.add(label);
+    }
+  }
+  if (protMap.has(3)) {
+    const ct = protMap.get(3);
+    if (ct !== "application/cbor" && ct !== "application/sacp+cbor" && ct !== 60) {
+      return { ok: false, reason: "unsupported_cose_content_type" };
+    }
+  }
+  return { ok: true };
+}
 
 // RFC 8410 ASN.1 PKCS#8 prefix for a 32-byte Ed25519 private key seed
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -576,6 +621,11 @@ export function verifySacpJumbf(jumbfBytes, {
 
   if (parsed.capsule?.protocol !== SACP_PROTOCOL_ID) {
     return failEarly("unsupported_sacp_protocol_version");
+  }
+
+  const critCheck = validateCoseProtectedHeaders(parsed.cose.protectedHeader, parsed.cose.unprotectedHeader);
+  if (!critCheck.ok) {
+    return failEarly(critCheck.reason);
   }
 
   const alg = parsed.cose.protectedHeader instanceof Map

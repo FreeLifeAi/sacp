@@ -672,9 +672,30 @@ export class SacpCasDag {
           };
         }
         const tCap = tombRes.capsule;
-        const tombstoneFieldsValid = (
+        const expectedTombstoneBody = (
           tCap &&
           tCap.capsule_kind === "sacp.tombstone.v1" &&
+          typeof tCap.original_node_hash === "string" &&
+          typeof tCap.purged_at === "string" &&
+          typeof tCap.retention_policy_version === "string" &&
+          typeof tCap.reason === "string"
+        )
+          ? {
+              capsule_kind: "sacp.tombstone.v1",
+              purged: true,
+              original_node_hash: tCap.original_node_hash,
+              stream_id: tCap.stream_id,
+              seq: tCap.seq,
+              parent_hash: tCap.parent_hash ?? null,
+              schema_order_sha256: tCap.schema_order_sha256,
+              schema_set_sha256: tCap.schema_set_sha256,
+              purged_at: tCap.purged_at,
+              retention_policy_version: tCap.retention_policy_version,
+              reason: tCap.reason
+            }
+          : null;
+        const tombstoneFieldsValid = (
+          expectedTombstoneBody !== null &&
           tCap.purged === true &&
           tCap.original_node_hash === n.node_hash &&
           tCap.dag_node_hash === n.node_hash &&
@@ -684,22 +705,27 @@ export class SacpCasDag {
           n.seq === expectedSeq &&
           (tCap.parent_hash ?? null) === expectedParentHash &&
           (n.parent_hash ?? null) === expectedParentHash &&
-          typeof tCap.purged_at === "string" &&
           Number.isFinite(Date.parse(tCap.purged_at)) &&
-          typeof tCap.retention_policy_version === "string" &&
           tCap.retention_policy_version.length > 0 &&
-          typeof tCap.reason === "string" &&
           tCap.reason.length > 0 &&
           n.schema_order_sha256 === tCap.schema_order_sha256 &&
           n.schema_set_sha256 === tCap.schema_set_sha256 &&
           (n.jumbf_sha256 === undefined || n.jumbf_sha256 === tombRes.jumbfSha256) &&
           (n.signer_kid === undefined || n.signer_kid === tCap.signer_kid) &&
           n.nodeBody &&
+          typeof n.nodeBody === "object" &&
           n.nodeBody.capsule_kind === "sacp.tombstone.v1" &&
+          n.nodeBody.purged === true &&
           n.nodeBody.original_node_hash === n.node_hash &&
           n.nodeBody.stream_id === streamId &&
           n.nodeBody.seq === expectedSeq &&
-          (n.nodeBody.parent_hash ?? null) === expectedParentHash
+          (n.nodeBody.parent_hash ?? null) === expectedParentHash &&
+          n.nodeBody.schema_order_sha256 === tCap.schema_order_sha256 &&
+          n.nodeBody.schema_set_sha256 === tCap.schema_set_sha256 &&
+          n.nodeBody.purged_at === tCap.purged_at &&
+          n.nodeBody.retention_policy_version === tCap.retention_policy_version &&
+          n.nodeBody.reason === tCap.reason &&
+          cborSha256Hex(n.nodeBody) === cborSha256Hex(expectedTombstoneBody)
         );
         if (!tombstoneFieldsValid) {
           return { valid: false, reason: "unsigned_or_invalid_tombstone", checkedNodes: i };
@@ -784,6 +810,24 @@ export class SacpCasDag {
       }
       if (n.jumbf_sha256 !== undefined && n.jumbf_sha256 !== jumbfRes.jumbfSha256) {
         return { valid: false, reason: `tampered_jumbf_sha256_column_at_seq_${expectedSeq}`, checkedNodes: i };
+      }
+      if (n.runtime_model_id !== undefined && n.runtime_model_id !== cap.runtime_model_id) {
+        return { valid: false, reason: `tampered_runtime_model_column_at_seq_${expectedSeq}`, checkedNodes: i };
+      }
+      if (n.policy_bundle_hash !== undefined && n.policy_bundle_hash !== cap.policy_bundle_hash) {
+        return { valid: false, reason: `tampered_policy_bundle_column_at_seq_${expectedSeq}`, checkedNodes: i };
+      }
+      if (n.prompt_sha256 !== undefined && n.prompt_sha256 !== cap.prompt_sha256) {
+        return { valid: false, reason: `tampered_prompt_sha256_column_at_seq_${expectedSeq}`, checkedNodes: i };
+      }
+      if (n.tool_io_sha256 !== undefined && n.tool_io_sha256 !== cap.tool_io_sha256) {
+        return { valid: false, reason: `tampered_tool_io_sha256_column_at_seq_${expectedSeq}`, checkedNodes: i };
+      }
+      if (n.output_sha256 !== undefined && n.output_sha256 !== cap.output_sha256) {
+        return { valid: false, reason: `tampered_output_sha256_column_at_seq_${expectedSeq}`, checkedNodes: i };
+      }
+      if (n.created_at !== undefined && n.created_at !== cap.timestamp_iso) {
+        return { valid: false, reason: `tampered_created_at_column_at_seq_${expectedSeq}`, checkedNodes: i };
       }
 
       if (seenHashes.has(cap.dag_node_hash)) {

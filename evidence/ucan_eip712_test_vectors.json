@@ -1,6 +1,6 @@
 {
   "schema": "freelife.sacp.ucan_eip712_prototype.test_vectors.v2",
-  "protocolVersion": "0.1.1",
+  "protocolVersion": "0.1.2",
   "tokenFormat": "ucan_jwt_prototype_v0",
   "authenticatorFixtureType": "software_synthesized_webauthn_p256_test_assertion",
   "license": "Apache-2.0",

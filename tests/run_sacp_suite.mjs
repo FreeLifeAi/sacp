@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// SACP v0.1.1 Conformance, Adversarial Regression, Concurrent CAS & Headless Browser Suite
+// SACP v0.1.2 Conformance, Adversarial Regression, Concurrent CAS & Headless Browser Suite
 // Zero external npm dependencies (uses Node v24 built-in `node:crypto`, `node:sqlite`, `node:http`, `WebSocket`).
 
 import { spawn } from "node:child_process";
@@ -37,6 +37,7 @@ import {
 } from "../sacp/cas_dag.mjs";
 import { MozillaCqKnowledgeCommons } from "../sacp/adapters/mozilla_cq.mjs";
 import {
+  computeEip712InvocationDigest,
   createUcanExecutionReceipt,
   encodeUint256Word,
   ExecutionBudgetLedger,
@@ -280,6 +281,38 @@ assertCheck("12_dag_cbor_rejects_forbidden_values_and_tags",
   expectThrowsTypeError(() => decodeDagCbor(new Uint8Array([0x9f, 0x01, 0xff])))
 );
 
+// v0.1.2 Conformance: UTF-8 BOM preservation, lone UTF-16 surrogates, DAG-CBOR -0, & CIDv0/CIDv1 binary validation
+const bomMapObj = { a: 1, "\uFEFFa": 2 };
+const bomCoreDecoded = decodeCbor(encodeCanonicalCbor(bomMapObj));
+const bomDagDecoded = decodeDagCbor(encodeDagCbor(bomMapObj));
+const sampleCidV0Bytes = Uint8Array.from(Buffer.from("12202c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae", "hex"));
+const validCidV0 = new DagCborCid(sampleCidV0Bytes);
+const roundtripCidV0 = decodeDagCbor(encodeDagCbor(validCidV0));
+assertCheck("12b_cbor_utf8_bom_lone_surrogates_neg_zero_and_cid_binary_validation",
+  decodeCbor(encodeCanonicalCbor("\uFEFFa")) === "\uFEFFa" &&
+  decodeDagCbor(encodeDagCbor("\uFEFFa")) === "\uFEFFa" &&
+  Object.keys(bomCoreDecoded).length === 2 &&
+  bomCoreDecoded.a === 1 &&
+  bomCoreDecoded["\uFEFFa"] === 2 &&
+  Object.keys(bomDagDecoded).length === 2 &&
+  bomDagDecoded.a === 1 &&
+  bomDagDecoded["\uFEFFa"] === 2 &&
+  expectThrowsTypeError(() => encodeCanonicalCbor("\uD800")) &&
+  expectThrowsTypeError(() => encodeDagCbor("\uD800")) &&
+  expectThrowsTypeError(() => encodeDagCbor({ "\uD800": 1, "\uD801": 2 })) &&
+  expectThrowsTypeError(() => encodeDagCbor(new Map([["\uDC00", 1]]))) &&
+  Object.is(decodeCbor(encodeCanonicalCbor(-0)), -0) &&
+  expectThrowsTypeError(() => encodeDagCbor(-0)) &&
+  expectThrowsTypeError(() => decodeDagCbor(Buffer.from("fb8000000000000000", "hex"))) &&
+  roundtripCidV0 instanceof DagCborCid &&
+  roundtripCidV0.equals(validCidV0) &&
+  expectThrowsTypeError(() => new DagCborCid(new Uint8Array([0x01]))) &&
+  expectThrowsTypeError(() => decodeDagCbor(Buffer.from("d82a420001", "hex"))) &&
+  expectThrowsTypeError(() => new DagCborCid(Buffer.from("01701220deadbeef", "hex"))) &&
+  expectThrowsTypeError(() => new DagCborCid(Buffer.from("01700000", "hex"))) &&
+  expectThrowsTypeError(() => new DagCborCid(Buffer.from("81007012202c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae", "hex")))
+);
+
 // ============================================================================
 // 2. W3C did:key + Standalone JUMBF/COSE + CAWG 1.1 + Fail-Closed Trust (`P1-R7`, `P1-R8`, `P1-R12`)
 // ============================================================================
@@ -394,6 +427,52 @@ const noKidJumbf = makeRawBox("jumb", new Uint8Array([
   ...makeRawBox("cose", encodeCanonicalCbor([noKidProtBytes, parsedSample.cose.unprotectedHeader, null, noKidSig]))
 ]));
 assertCheck("20_jumbf_rejects_missing_protected_kid", verifySacpJumbf(noKidJumbf, { trustBundle }).reason === "missing_protected_cose_kid");
+
+// v0.1.2 Conformance: RFC 9052 Section 3.1 COSE `crit` (header label 2) enforcement
+function buildSignedJumbfWithCustomCoseHeaders(protectedMap, unprotectedPatch = null) {
+  const protBytes = encodeCanonicalCbor(protectedMap);
+  const sigBytes = new Uint8Array(sign(
+    null,
+    Buffer.from(encodeCanonicalCbor(["Signature1", protBytes, parsedSample.jumdPayload, parsedSample.cborPayload])),
+    signerAlpha.privateKey
+  ));
+  const unprot = unprotectedPatch
+    ? { ...parsedSample.cose.unprotectedHeader, ...unprotectedPatch }
+    : parsedSample.cose.unprotectedHeader;
+  return makeRawBox("jumb", new Uint8Array([
+    ...makeRawBox("jumd", parsedSample.jumdPayload),
+    ...makeRawBox("cbor", parsedSample.cborPayload),
+    ...makeRawBox("cose", encodeCanonicalCbor([protBytes, unprot, null, sigBytes]))
+  ]));
+}
+const kidBytesAlpha = new TextEncoder().encode(signerAlpha.keyId);
+const critEmptyJumbf = buildSignedJumbfWithCustomCoseHeaders(
+  new Map([[1, -8], [2, []], [3, "application/cbor"], [4, kidBytesAlpha]])
+);
+const critMissingTargetJumbf = buildSignedJumbfWithCustomCoseHeaders(
+  new Map([[1, -8], [2, ["must-understand"]], [3, "application/cbor"], [4, kidBytesAlpha]])
+);
+const critUnknownTargetJumbf = buildSignedJumbfWithCustomCoseHeaders(
+  new Map([[1, -8], [2, ["must-understand"]], [3, "application/cbor"], [4, kidBytesAlpha], ["must-understand", "deny-everything"]])
+);
+const critUnprotectedJumbf = buildSignedJumbfWithCustomCoseHeaders(
+  new Map([[1, -8], [3, "application/cbor"], [4, kidBytesAlpha]]),
+  { 2: [1] }
+);
+const critValidSupportedJumbf = buildSignedJumbfWithCustomCoseHeaders(
+  new Map([[1, -8], [2, [1, 3, 4]], [3, "application/cbor"], [4, kidBytesAlpha]])
+);
+assertCheck("20b_cose_rfc9052_crit_protected_header_enforcement",
+  verifySacpJumbf(critEmptyJumbf, { trustBundle }).decision === "DENY" &&
+  verifySacpJumbf(critEmptyJumbf, { trustBundle }).reason === "unsupported_or_malformed_cose_crit_header" &&
+  verifySacpJumbf(critMissingTargetJumbf, { trustBundle }).decision === "DENY" &&
+  verifySacpJumbf(critMissingTargetJumbf, { trustBundle }).reason === "unsupported_or_malformed_cose_crit_header" &&
+  verifySacpJumbf(critUnknownTargetJumbf, { trustBundle }).decision === "DENY" &&
+  verifySacpJumbf(critUnknownTargetJumbf, { trustBundle }).reason === "unsupported_or_malformed_cose_crit_header" &&
+  verifySacpJumbf(critUnprotectedJumbf, { trustBundle }).decision === "DENY" &&
+  verifySacpJumbf(critUnprotectedJumbf, { trustBundle }).reason === "unsupported_or_malformed_cose_crit_header" &&
+  verifySacpJumbf(critValidSupportedJumbf, { trustBundle }).decision === "ALLOW"
+);
 
 const badDateJumbf = packSacpJumbf({
   capsule: { capsule_id: "cap-baddate", dag_node_hash: sha256Hex("bd"), valid_until: "not-a-valid-iso-date" },
@@ -576,6 +655,42 @@ assertCheck("31b_sqlite_tail_deletion_without_pinned_head_and_tombstone_schema_t
   tailDelRes.valid === false &&
   tailDelRes.reason === "sqlite_stream_head_table_mismatch" &&
   dag.verifyStreamLineage("tombstone-stream", { trustBundle, overrideNodes: tombSchemaTamperNodes }).valid === false
+);
+
+// v0.1.2 Conformance: Full SQLite projected column & tombstoned `node_json` metadata cross-check
+const colMutationsOk = [
+  ["runtime_model_id", "forged-model"],
+  ["policy_bundle_hash", "forged-policy"],
+  ["prompt_sha256", sha256Hex("forged-prompt")],
+  ["tool_io_sha256", sha256Hex("forged-tool-io")],
+  ["output_sha256", sha256Hex("forged-output")],
+  ["created_at", "1999-12-31T23:59:59Z"]
+].every(([colName, badVal]) => {
+  const colDag = new SacpCasDag(":memory:");
+  const c1 = colDag.appendTransition({ streamId: "col-check", expectedHead: null, runtimeModelId: "m1", policyBundleHash: "p1", promptText: "pr1", outputText: "o1", signer: signerAlpha });
+  colDag.appendTransition({ streamId: "col-check", expectedHead: c1.nodeHash, runtimeModelId: "m1", policyBundleHash: "p1", promptText: "pr2", outputText: "o2", signer: signerAlpha });
+  colDag.db.prepare(`UPDATE dag_nodes SET ${colName} = ? WHERE stream_id = ? AND seq = 1`).run(badVal, "col-check");
+  const check = colDag.verifyStreamLineage("col-check", { trustBundle });
+  colDag.close();
+  return check.valid === false;
+});
+const tombJsonTamperDag = new SacpCasDag(":memory:");
+const tj1 = tombJsonTamperDag.appendTransition({ streamId: "tomb-json", expectedHead: null, runtimeModelId: "m", policyBundleHash: "p", outputText: "1", signer: signerAlpha });
+tombJsonTamperDag.tombstoneNodePayload(tj1.nodeHash, { signer: signerAlpha, reason: "authorized_retention", retentionPolicyVersion: "ret-v1" });
+const tjRow = tombJsonTamperDag.db.prepare("SELECT node_json FROM dag_nodes WHERE node_hash = ?").get(tj1.nodeHash);
+const mutatedTombReason = { ...JSON.parse(tjRow.node_json), reason: "spoofed_reason" };
+tombJsonTamperDag.db.prepare("UPDATE dag_nodes SET node_json = ? WHERE node_hash = ?").run(JSON.stringify(mutatedTombReason), tj1.nodeHash);
+const tombReasonTamperRes = tombJsonTamperDag.verifyStreamLineage("tomb-json", { trustBundle });
+const mutatedTombRetVer = { ...JSON.parse(tjRow.node_json), retention_policy_version: "spoofed-v9" };
+tombJsonTamperDag.db.prepare("UPDATE dag_nodes SET node_json = ? WHERE node_hash = ?").run(JSON.stringify(mutatedTombRetVer), tj1.nodeHash);
+const tombRetVerTamperRes = tombJsonTamperDag.verifyStreamLineage("tomb-json", { trustBundle });
+tombJsonTamperDag.close();
+assertCheck("31c_sqlite_all_projected_columns_and_tombstone_json_cross_checked",
+  colMutationsOk &&
+  tombReasonTamperRes.valid === false &&
+  tombReasonTamperRes.reason === "unsigned_or_invalid_tombstone" &&
+  tombRetVerTamperRes.valid === false &&
+  tombRetVerTamperRes.reason === "unsigned_or_invalid_tombstone"
 );
 
 const sOrder1 = dag.appendTransition({
@@ -798,6 +913,33 @@ assertCheck("39b_mozilla_cq_blocks_tombstone_claim_resurrection_and_untrusted_1n
   cqSingleQuery.valid === false &&
   cqSingleQuery.decision === "DENY" &&
   cqSingleQuery.count === 0
+);
+
+// v0.1.2 Conformance: Sibling `MozillaCqKnowledgeCommons` instance revocation & flag freshness
+const cqSibDag = new SacpCasDag(":memory:");
+const cqPeerA = new MozillaCqKnowledgeCommons({ dag: cqSibDag, streamId: "cq-sibling" });
+const sibProp1 = cqPeerA.propose({ topic: "medicine", statement: "Initial unverified claim", agentSigner: signerAlpha });
+const sibProp2 = cqPeerA.propose({ topic: "physics", statement: "Disputed measurement", agentSigner: signerAlpha });
+const cqPeerB = new MozillaCqKnowledgeCommons({ dag: cqSibDag, streamId: "cq-sibling" });
+cqPeerB.revoke({ claimId: sibProp1.claimId, reason: "Dangerous misinformation retracted", agentSigner: signerAlpha });
+cqPeerB.flag({ claimId: sibProp2.claimId, reason: "Sensor calibration error", agentSigner: signerBeta });
+const peerAQueryDefault = cqPeerA.query({ trustBundle });
+const peerAQueryAll = cqPeerA.query({ trustBundle, includeFlaggedOrRevoked: true });
+let peerAEndorseRevokedBlocked = false;
+try {
+  cqPeerA.endorse({ claimId: sibProp1.claimId, rationale: "Stale endorse attempt", agentSigner: signerBeta });
+} catch {
+  peerAEndorseRevokedBlocked = true;
+}
+cqSibDag.close();
+assertCheck("39c_mozilla_cq_sibling_instance_revoke_and_flag_freshness",
+  peerAQueryDefault.valid === true &&
+  peerAQueryDefault.decision === "ALLOW" &&
+  peerAQueryDefault.count === 0 &&
+  peerAQueryAll.count === 2 &&
+  peerAQueryAll.results.find(r => r.claimId === sibProp1.claimId)?.status === "REVOKED" &&
+  peerAQueryAll.results.find(r => r.claimId === sibProp2.claimId)?.status === "FLAGGED" &&
+  peerAEndorseRevokedBlocked
 );
 
 // P1-R11 & P1-R14: Official Keccak/EIP-712 vectors + Byte-deterministic 5-vector generator
@@ -1046,6 +1188,83 @@ assertCheck("45b_eip712_nonce_binding_blocks_mutation_and_allows_distinct_identi
   dRun1Replay.reason === "replay_invocation_nonce_detected"
 );
 
+// v0.1.2 Conformance: `ExecutionBudgetLedger` blocks cross-tool cap borrowing (`cheap=10` vs `expensive=100`) & parent-cap splitting
+const dualToolToken = issueUcanToken({
+  issuerSigner: advRoot,
+  audienceDid: advWorker.keyId,
+  capabilities: [
+    { with: "sacp://enclave/compute/job-dual", can: "agent/invoke", nb: { allowedTools: ["cheap"], spendAsset: "USDFC", maxSpendAmount: "10" } },
+    { with: "sacp://enclave/compute/job-dual", can: "agent/invoke", nb: { allowedTools: ["expensive"], spendAsset: "USDFC", maxSpendAmount: "100" } }
+  ],
+  expiresAtUnix: evalUnix + 3600
+});
+const cheapRun1 = createUcanExecutionReceipt({
+  ucanToken: dualToolToken.token,
+  invocation: { nonce: "cheap-1", resource: "sacp://enclave/compute/job-dual", action: "agent/invoke", toolName: "cheap", spendAsset: "USDFC", spendAmount: "8", inputPayload: { n: 1 }, outputPayload: {} },
+  executorEd25519Signer: advWorker
+});
+const cheapRun2 = createUcanExecutionReceipt({
+  ucanToken: dualToolToken.token,
+  invocation: { nonce: "cheap-2", resource: "sacp://enclave/compute/job-dual", action: "agent/invoke", toolName: "cheap", spendAsset: "USDFC", spendAmount: "8", inputPayload: { n: 2 }, outputPayload: {} },
+  executorEd25519Signer: advWorker
+});
+const expensiveRun1 = createUcanExecutionReceipt({
+  ucanToken: dualToolToken.token,
+  invocation: { nonce: "exp-1", resource: "sacp://enclave/compute/job-dual", action: "agent/invoke", toolName: "expensive", spendAsset: "USDFC", spendAmount: "50", inputPayload: { n: 3 }, outputPayload: {} },
+  executorEd25519Signer: advWorker
+});
+const dualToolLedger = new ExecutionBudgetLedger();
+const dtRes1 = dualToolLedger.verifyAndCommit({ receipt: cheapRun1.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix });
+const dtRes2 = dualToolLedger.verifyAndCommit({ receipt: cheapRun2.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix });
+const dtExpRes = dualToolLedger.verifyAndCommit({ receipt: expensiveRun1.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix });
+
+const sharedParentUcan = issueUcanToken({
+  issuerSigner: advRoot,
+  audienceDid: advOrch.keyId,
+  capabilities: [{ with: "sacp://enclave/compute/*", can: "agent/invoke", nb: { allowedTools: ["zk_prove"], spendAsset: "USDFC", maxSpendAmount: "50" } }],
+  expiresAtUnix: evalUnix + 7200
+});
+const splitChild1 = issueUcanToken({
+  issuerSigner: advOrch,
+  audienceDid: advWorker.keyId,
+  capabilities: [{ with: "sacp://enclave/compute/c1", can: "agent/invoke", nb: { allowedTools: ["zk_prove"], spendAsset: "USDFC", maxSpendAmount: "40" } }],
+  expiresAtUnix: evalUnix + 3600,
+  nonce: "split-c1",
+  proofTokens: [sharedParentUcan.token]
+});
+const splitChild2 = issueUcanToken({
+  issuerSigner: advOrch,
+  audienceDid: advWorker.keyId,
+  capabilities: [{ with: "sacp://enclave/compute/c2", can: "agent/invoke", nb: { allowedTools: ["zk_prove"], spendAsset: "USDFC", maxSpendAmount: "40" } }],
+  expiresAtUnix: evalUnix + 3600,
+  nonce: "split-c2",
+  proofTokens: [sharedParentUcan.token]
+});
+const splitRcpt1 = createUcanExecutionReceipt({
+  ucanToken: splitChild1.token,
+  invocation: { nonce: "sp-1", resource: "sacp://enclave/compute/c1", action: "agent/invoke", toolName: "zk_prove", spendAsset: "USDFC", spendAmount: "30", inputPayload: {}, outputPayload: {} },
+  executorEd25519Signer: advWorker
+});
+const splitRcpt2 = createUcanExecutionReceipt({
+  ucanToken: splitChild2.token,
+  invocation: { nonce: "sp-2", resource: "sacp://enclave/compute/c2", action: "agent/invoke", toolName: "zk_prove", spendAsset: "USDFC", spendAmount: "25", inputPayload: {}, outputPayload: {} },
+  executorEd25519Signer: advWorker
+});
+const splitLedger = new ExecutionBudgetLedger();
+const spRes1 = splitLedger.verifyAndCommit({ receipt: splitRcpt1.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix });
+const spRes2 = splitLedger.verifyAndCommit({ receipt: splitRcpt2.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix });
+assertCheck("45c_execution_budget_ledger_blocks_cross_tool_cap_borrowing_and_parent_splitting",
+  dtRes1.decision === "ALLOW" &&
+  dtRes2.decision === "DENY" &&
+  dtRes2.reason === "cumulative_budget_cap_exceeded" &&
+  dtExpRes.decision === "ALLOW" &&
+  dualToolLedger.getCumulativeCapabilitySpend(dualToolToken.prototype_token_digest, 0, "USDFC") === 8n &&
+  dualToolLedger.getCumulativeCapabilitySpend(dualToolToken.prototype_token_digest, 1, "USDFC") === 50n &&
+  spRes1.decision === "ALLOW" &&
+  spRes2.decision === "DENY" &&
+  spRes2.reason === "cumulative_budget_cap_exceeded"
+);
+
 const zeroSpendUcan = issueUcanToken({
   issuerSigner: advRoot,
   audienceDid: advWorker.keyId,
@@ -1111,6 +1330,71 @@ assertCheck("48_webauthn_blocks_unpinned_p256_jwk_and_wrong_origin",
     trustedWebAuthnPublicKeyJwk: advTrustedPasskey.publicKeyJwk,
     evalUnixSeconds: evalUnix
   }).decision === "DENY"
+);
+
+// v0.1.2 Conformance: Unbound receipt metadata consistency, `requireUserVerification` propagation, & strict EIP-712 types
+const metaTamperChainId = structuredClone(validDemoReceipt);
+metaTamperChainId.invocation.spend_chain_id = 1;
+const metaTamperDecimals = structuredClone(validDemoReceipt);
+metaTamperDecimals.invocation.spend_decimals = 6;
+const metaTamperKind = structuredClone(validDemoReceipt);
+metaTamperKind.invocation.spend_asset_kind = "erc20";
+const metaTamperDomSep = structuredClone(validDemoReceipt);
+metaTamperDomSep.eip712.domain_separator = "0xdead";
+const metaTamperStructHash = structuredClone(validDemoReceipt);
+metaTamperStructHash.eip712.struct_hash = "0xbeef";
+
+const upOnlyReceiptBundle = createUcanExecutionReceipt({
+  ucanToken: zeroSpendUcan.token,
+  invocation: { nonce: "up-only-01", resource: "sacp://enclave/storage/item1", action: "agent/invoke", toolName: "ipfs_pin", spendAttoFil: "0", inputPayload: {}, outputPayload: {} },
+  executorEd25519Signer: advWorker,
+  delegatorWebAuthnP256Signer: advTrustedPasskey,
+  webauthnFlags: 0x01 // UP=1, UV=0
+});
+const rootSignedUvToken = issueUcanToken({
+  issuerSigner: advRoot,
+  audienceDid: advWorker.keyId,
+  capabilities: [{ with: "sacp://enclave/storage/*", can: "agent/invoke", nb: { allowedTools: ["ipfs_pin"], maxSpendAttoFil: "0" } }],
+  facts: [{ webauthn_jwk_sha256: advTrustedPasskey.jwkSha256, require_uv: true }],
+  expiresAtUnix: evalUnix + 3600
+});
+const rootUvUpOnlyBundle = createUcanExecutionReceipt({
+  ucanToken: rootSignedUvToken.token,
+  invocation: { nonce: "root-uv-01", resource: "sacp://enclave/storage/item1", action: "agent/invoke", toolName: "ipfs_pin", spendAttoFil: "0", inputPayload: {}, outputPayload: {} },
+  executorEd25519Signer: advWorker,
+  delegatorWebAuthnP256Signer: advTrustedPasskey,
+  webauthnFlags: 0x01
+});
+
+const baseEip712ValidArgs = {
+  tokenDigest: "sha256:" + "a".repeat(64),
+  nonce: "n1",
+  resource: "sacp://enclave/x",
+  action: "agent/invoke",
+  toolName: "ipfs_pin",
+  spendAsset: "attoFIL",
+  spendAmount: 0n,
+  inputSha256Hex: "b".repeat(64),
+  outputSha256Hex: "c".repeat(64),
+  expiresAtUnix: evalUnix + 60
+};
+assertCheck("48b_ucan_metadata_consistency_uv_propagation_and_strict_eip712_types",
+  verifyUcanExecutionReceipt({ receipt: metaTamperChainId, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds }).reason === "inconsistent_invocation_spend_metadata" &&
+  verifyUcanExecutionReceipt({ receipt: metaTamperDecimals, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds }).reason === "inconsistent_invocation_spend_metadata" &&
+  verifyUcanExecutionReceipt({ receipt: metaTamperKind, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds }).reason === "inconsistent_invocation_spend_metadata" &&
+  verifyUcanExecutionReceipt({ receipt: metaTamperDomSep, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds }).reason === "tampered_eip712_domain_or_struct_metadata" &&
+  verifyUcanExecutionReceipt({ receipt: metaTamperStructHash, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds }).reason === "tampered_eip712_domain_or_struct_metadata" &&
+  verifyUcanExecutionReceipt({ receipt: upOnlyReceiptBundle.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix }).decision === "ALLOW" &&
+  verifyUcanExecutionReceipt({ receipt: upOnlyReceiptBundle.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix, requireUserVerification: true }).decision === "DENY" &&
+  verifyUcanExecutionReceipt({ receipt: upOnlyReceiptBundle.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix, requireUserVerification: true }).reason === "tampered_webauthn_assertion:user_verification_flag_missing" &&
+  verifyUcanExecutionReceipt({ receipt: rootUvUpOnlyBundle.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix }).decision === "DENY" &&
+  verifyUcanExecutionReceipt({ receipt: computeReceiptA.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix, requireUserVerification: true }).reason === "missing_required_webauthn_assertion" &&
+  expectThrowsTypeError(() => encodeUint256Word(Number.MAX_SAFE_INTEGER + 1)) &&
+  expectThrowsTypeError(() => encodeUint256Word("0x10")) &&
+  expectThrowsTypeError(() => computeEip712InvocationDigest({ ...baseEip712ValidArgs, verifyingContract: "0x" })) &&
+  expectThrowsTypeError(() => computeEip712InvocationDigest({ ...baseEip712ValidArgs, verifyingContract: "0x1" })) &&
+  expectThrowsTypeError(() => computeEip712InvocationDigest({ ...baseEip712ValidArgs, verifyingContract: "0x0000000000000000000000000000000000000000z" })) &&
+  expectThrowsTypeError(() => computeEip712InvocationDigest({ ...baseEip712ValidArgs, inputSha256Hex: "0x1234" }))
 );
 
 const rover = new EmbodiedRoverCustodyChain({
@@ -1203,6 +1487,41 @@ if (chromeBin) {
       bCawgChecks[3].decision === "DENY"
     );
 
+    const bCritAndBom = await evalInBrowser(`(async () => {
+      const critChecks = await Promise.all([
+        window.verifySacpJumbfHex(${JSON.stringify({ jumbfHex: Buffer.from(critEmptyJumbf).toString("hex"), trustBundle })}),
+        window.verifySacpJumbfHex(${JSON.stringify({ jumbfHex: Buffer.from(critMissingTargetJumbf).toString("hex"), trustBundle })}),
+        window.verifySacpJumbfHex(${JSON.stringify({ jumbfHex: Buffer.from(critUnknownTargetJumbf).toString("hex"), trustBundle })}),
+        window.verifySacpJumbfHex(${JSON.stringify({ jumbfHex: Buffer.from(critUnprotectedJumbf).toString("hex"), trustBundle })}),
+        window.verifySacpJumbfHex(${JSON.stringify({ jumbfHex: Buffer.from(critValidSupportedJumbf).toString("hex"), trustBundle })})
+      ]);
+      const bomDecoded = window.sacpDecodeCborHex("a261610164efbbbf6102");
+      let surrogateThrewTypeError = false;
+      try {
+        window.sacpEncodeCanonicalCborHex("\\uD800");
+      } catch (err) {
+        surrogateThrewTypeError = err instanceof TypeError;
+      }
+      return {
+        critDecisions: critChecks.map(c => c.decision),
+        critReasons: critChecks.map(c => c.reason),
+        bomKeyCount: Object.keys(bomDecoded).length,
+        bomValuesMatch: bomDecoded.a === 1 && bomDecoded["\\uFEFFa"] === 2,
+        surrogateThrewTypeError
+      };
+    })()`);
+    assertCheck("53b_headless_browser_cose_crit_and_cbor_bom_surrogate_parity",
+      bCritAndBom.critDecisions[0] === "DENY" &&
+      bCritAndBom.critReasons[0] === "unsupported_or_malformed_cose_crit_header" &&
+      bCritAndBom.critDecisions[1] === "DENY" &&
+      bCritAndBom.critDecisions[2] === "DENY" &&
+      bCritAndBom.critDecisions[3] === "DENY" &&
+      bCritAndBom.critDecisions[4] === "ALLOW" &&
+      bCritAndBom.bomKeyCount === 2 &&
+      bCritAndBom.bomValuesMatch === true &&
+      bCritAndBom.surrogateThrewTypeError === true
+    );
+
     for (const vec of ucanSuite.vectors) {
       const bVec = await evalInBrowser(`window.verifyFilecoinUcanReceipt(${JSON.stringify({
         receipt: vec.receipt,
@@ -1260,6 +1579,42 @@ if (chromeBin) {
       bAdvUcan[4].decision === "DENY" &&
       bAdvUcan[5].decision === "DENY" &&
       bAdvUcan[5].reason === "eip712_digest_tampered"
+    );
+
+    const bV012Ucan = await evalInBrowser(`(async () => {
+      const checks = await Promise.all([
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: metaTamperChainId, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds })}),
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: metaTamperDecimals, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds })}),
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: metaTamperKind, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds })}),
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: metaTamperDomSep, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds })}),
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: metaTamperStructHash, trustedRootDid: ucanSuite.trustedRootAuthority.did, evalUnixSeconds: ucanSuite.replayEvalUnixSeconds })}),
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: upOnlyReceiptBundle.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix })}),
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: upOnlyReceiptBundle.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix, requireUserVerification: true })}),
+        window.verifyFilecoinUcanReceipt(${JSON.stringify({ receipt: rootUvUpOnlyBundle.receipt, trustedRootDid: advRoot.keyId, evalUnixSeconds: evalUnix })})
+      ]);
+      const baseArgs = ${JSON.stringify({ ...baseEip712ValidArgs, spendAmount: "0" })};
+      const strictRejects = [
+        () => window.sacpComputeEip712Digest({ ...baseArgs, verifyingContract: "0x" }),
+        () => window.sacpComputeEip712Digest({ ...baseArgs, verifyingContract: "0x0000000000000000000000000000000000000000z" }),
+        () => window.sacpComputeEip712Digest({ ...baseArgs, spendAmount: Number.MAX_SAFE_INTEGER + 1 })
+      ].every(fn => {
+        try { fn(); return false; } catch (e) { return e instanceof TypeError; }
+      });
+      return { checks, strictRejects };
+    })()`);
+    assertCheck("55b_headless_browser_metadata_consistency_uv_flag_and_strict_eip712",
+      bV012Ucan.checks[0].reason === "inconsistent_invocation_spend_metadata" &&
+      bV012Ucan.checks[1].reason === "inconsistent_invocation_spend_metadata" &&
+      bV012Ucan.checks[2].reason === "inconsistent_invocation_spend_metadata" &&
+      bV012Ucan.checks[3].reason === "tampered_eip712_domain_or_struct_metadata" &&
+      bV012Ucan.checks[4].reason === "tampered_eip712_domain_or_struct_metadata" &&
+      bV012Ucan.checks[5].decision === "ALLOW" &&
+      bV012Ucan.checks[5].verificationScope === "stateless_signature_and_caveat_verification" &&
+      bV012Ucan.checks[6].decision === "DENY" &&
+      bV012Ucan.checks[6].reason === "user_verification_flag_missing" &&
+      bV012Ucan.checks[7].decision === "DENY" &&
+      bV012Ucan.checks[7].reason === "user_verification_flag_missing" &&
+      bV012Ucan.strictRejects === true
     );
 
     const bRover = await evalInBrowser(`window.verifyEmbodiedRoverChain(${JSON.stringify({

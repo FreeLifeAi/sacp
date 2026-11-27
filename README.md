@@ -1,4 +1,4 @@
-# Sovereign Agent Capsule Protocol (`SACP` v0.1.1)
+# Sovereign Agent Capsule Protocol (`SACP` v0.1.2)
 
 **License**: `Apache-2.0` (see [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE))  
 **Security & Threat Model**: [`SECURITY.md`](SECURITY.md) (`Contact@freelifeai.com`)  
@@ -8,34 +8,34 @@
 
 `SACP` is an experimental open binary state, capability-delegation, and provenance baseline for sealing local agent state transitions, tool-schema digests, and execution receipts into signed `ISO/IEC 19566-5:2023` JUMBF superboxes (`jumd` + `cbor` + `cose` `COSE_Sign1` `Ed25519`) verified offline against caller-pinned trust and revocation bundles.
 
-Static WebAssembly compilation and `.rodata` string inspection of `@contentauth/c2pa-web` (`0.17.2`, recorded in [`evidence/adobe_c2pa_wasm_audit.json`](evidence/adobe_c2pa_wasm_audit.json)) shows media/container asset handlers (`jpeg`, `png`, `bmff`, `pdf`, `gif`, `tiff`, `riff`) and zero `application/jsonl` or `application/x-ndjson` stream handlers. `SACP` v0.1.1 ships an experimental standalone JUMBF/COSE profile (`experimental_standalone_sacp_jumbf_cose_profile`) alongside a zero-network `WebCrypto` HTML verifier (`verifier/verifier.html`, `67,393` bytes).
+Static WebAssembly compilation and `.rodata` string inspection of `@contentauth/c2pa-web` (`0.17.2`, recorded in [`evidence/adobe_c2pa_wasm_audit.json`](evidence/adobe_c2pa_wasm_audit.json)) shows media/container asset handlers (`jpeg`, `png`, `bmff`, `pdf`, `gif`, `tiff`, `riff`) and zero `application/jsonl` or `application/x-ndjson` stream handlers. `SACP` v0.1.2 ships an experimental standalone JUMBF/COSE profile (`experimental_standalone_sacp_jumbf_cose_profile`) alongside a zero-network `WebCrypto` HTML verifier (`verifier/verifier.html`, `74,613` bytes).
 
 ## Protocol Version & Package Exports
 
 - **Protocol Identifier**: `freelife.sacp.v1`
 - **Carrier Classification**: `experimental_standalone_sacp_jumbf_cose_profile` (standalone ISO/IEC 19566-5 `jumb` superbox; not yet embedded inside a C2PA 2.5 Manifest Store or validated by third-party C2PA media SDKs)
-- **Package Version**: `@freelifeai/sacp@0.1.1`
+- **Package Version**: `@freelifeai/sacp@0.1.2`
 
 | Subpath Export | Backing Module | Scope |
 | :--- | :--- | :--- |
 | `@freelifeai/sacp/cbor` | [`sacp/cbor.mjs`](sacp/cbor.mjs) | `RFC 8949` canonical CBOR + strict `IPLD DAG-CBOR` (Tag `42` CIDs, `float64` only) |
-| `@freelifeai/sacp/jumbf` | [`sacp/jumbf.mjs`](sacp/jumbf.mjs) | Standalone JUMBF packer/parser, `COSE_Sign1` `Ed25519`, `did:key`, `CAWG 1.1` gates |
+| `@freelifeai/sacp/jumbf` | [`sacp/jumbf.mjs`](sacp/jumbf.mjs) | Standalone JUMBF packer/parser, `COSE_Sign1` `Ed25519` (`RFC 9052` `crit`), `did:key`, `CAWG 1.1` gates |
 | `@freelifeai/sacp/cas_dag` | [`sacp/cas_dag.mjs`](sacp/cas_dag.mjs) | SQLite WAL `CAS` causal DAG, recursive schema digests, signed tombstones, manifest guard |
-| `@freelifeai/sacp/adapters/filecoin_ucan` | [`sacp/adapters/filecoin_ucan.mjs`](sacp/adapters/filecoin_ucan.mjs) | `ucan_jwt_prototype_v0` capability DAGs, `EIP-712` digests, `WebAuthn P-256`, budget ledger |
+| `@freelifeai/sacp/adapters/filecoin_ucan` | [`sacp/adapters/filecoin_ucan.mjs`](sacp/adapters/filecoin_ucan.mjs) | `ucan_jwt_prototype_v0` capability DAGs, `EIP-712` digests, `WebAuthn P-256`, capability-path budget ledger |
 | `@freelifeai/sacp/adapters/mozilla_cq` | [`sacp/adapters/mozilla_cq.mjs`](sacp/adapters/mozilla_cq.mjs) | `cq`-inspired local knowledge-commons prototype over verified JUMBF capsules |
 | `@freelifeai/sacp/adapters/embodied_rover` | [`sacp/adapters/embodied_rover.mjs`](sacp/adapters/embodied_rover.mjs) | Deterministic simulated telemetry interlock and offline spool prototype |
 
 ## Architecture & Module Details
 
-* **`sacp/cbor.mjs`**: Dual deterministic CBOR codec:
+* **`sacp/cbor.mjs`**: Dual deterministic CBOR codec (`ignoreBOM: true` UTF-8 decoding and `TypeError` rejection of ill-formed UTF-16 lone surrogates):
   1. `encodeCanonicalCbor` / `decodeCbor`: `RFC 8949` Section 4.2.1 Core Deterministic CBOR (shortest-width floats, bytewise lexicographic encoded-key sorting across major types, `__proto__` pollution immunity, duplicate key rejection, and pre-allocation bounds) for SACP/COSE structures.
-  2. `encodeDagCbor` / `decodeDagCbor` / `DagCborCid`: Strict `IPLD DAG-CBOR` profile enforcing 64-bit IEEE 754 `float64` (`0xfb`) for all floats, string-only map keys sorted by UTF-8 byte length ascending then bytewise lexicographic order, binary CID Tag `42` with `0x00` multibase prefix, and `TypeError` rejection of `NaN`, `Infinity`, `undefined`, non-string keys, indefinite lengths, and tags `!= 42`.
-* **`sacp/jumbf.mjs`**: Standalone `ISO/IEC 19566-5:2023` JUMBF superbox packer and parser (`freelife.sacp.v1`), `COSE_Sign1` `Ed25519` signing/verification, `W3C did:key:z6Mk...` multicodec derivation, fail-closed `trustBundle` anchoring (returning `UNTRUSTED` when `trustBundle` is omitted, with orthogonal booleans `{ signatureValid, signerTrusted, revoked, headCurrent, usePermitted }`), and canonical namespaced `CAWG 1.1` permission gates (`cawg.ai_inference`, `cawg.ai_training`, `cawg.ai_generative_training`, `cawg.data_mining`, failing closed on `constrained` unless `satisfiedConstraints` explicitly matches).
-* **`sacp/cas_dag.mjs`**: Atomic SQLite WAL Compare-And-Swap (`409 CAS_CONFLICT` with visible fork logging, tested across concurrent multi-process writers) and idempotent nonce replay detection (`409 REPLAY_CONFLICT`), recursive typed JSON Schema order vs. set digests (`computeSchemaDigests`), JUMBF-authenticated lineage verification (`verifyStreamLineage`, cross-checking signed capsule fields against SQLite columns), signed tombstone capsules (`tombstoneNodePayload`, logical SQLite redaction), and `evaluateShardHandoff()` (5-tuple manifest compatibility decision function).
-* **`sacp/adapters/filecoin_ucan.mjs`**: Custom JWT-shaped capability-delegation prototype (`ucan_jwt_prototype_v0`, `prototype_token_digest: "sha256:..."`) walking all parent proofs in `prf` recursively as a cycle-guarded DAG, single-schema `AgentInvocation` `EIP-712` typed-data digests (verified against official Keccak-256 and Ethereum `EIP-712` `Mail` vectors) signed by executor `Ed25519` keys (binding `webauthn_assertion_sha256`), software-synthesized `WebAuthn P-256` test assertions (`ASN.1 DER` <-> `IEEE P1363` + canonical low-S check), explicit `attoFIL` vs. `USDFC` spend schemas, stateful `ExecutionBudgetLedger` tracking, and 5 deterministic demo vectors in [`evidence/ucan_eip712_test_vectors.json`](evidence/ucan_eip712_test_vectors.json). Upstream UCAN 1.0 DAG-CBOR `varsig` envelopes, EVM `secp256k1` wallet signing, and hardware FIDO2 authenticator attestation are future work.
-* **`sacp/adapters/mozilla_cq.mjs`**: `cq`-inspired local knowledge-commons prototype (`propose`, `endorse`/`confirm`, `flag`, proposer/moderator-scoped `revoke`, and `trustBundle`-required `query`) rehydrating claims strictly from signature-verified JUMBF capsules and rejecting unsigned SQLite `node_json` mutations.
+  2. `encodeDagCbor` / `decodeDagCbor` / `DagCborCid`: Strict `IPLD DAG-CBOR` profile enforcing 64-bit IEEE 754 `float64` (`0xfb`) for all floats, string-only map keys sorted by UTF-8 byte length ascending then bytewise lexicographic order, binary CID Tag `42` with `0x00` multibase prefix and strict `CIDv0`/`CIDv1` minimal-varint multihash validation, and `TypeError` rejection of `-0`, `NaN`, `Infinity`, `undefined`, non-string keys, indefinite lengths, and tags `!= 42`.
+* **`sacp/jumbf.mjs`**: Standalone `ISO/IEC 19566-5:2023` JUMBF superbox packer and parser (`freelife.sacp.v1`), `COSE_Sign1` `Ed25519` signing/verification with strict `RFC 9052` Section 3.1 `crit` protected header enforcement, `W3C did:key:z6Mk...` multicodec derivation, fail-closed `trustBundle` anchoring (returning `UNTRUSTED` when `trustBundle` is omitted, with orthogonal booleans `{ signatureValid, signerTrusted, revoked, headCurrent, usePermitted }`), and canonical namespaced `CAWG 1.1` permission gates (`cawg.ai_inference`, `cawg.ai_training`, `cawg.ai_generative_training`, `cawg.data_mining`, failing closed on `constrained` unless `satisfiedConstraints` explicitly matches).
+* **`sacp/cas_dag.mjs`**: Atomic SQLite WAL Compare-And-Swap (`409 CAS_CONFLICT` with visible fork logging, tested across concurrent multi-process writers) and idempotent nonce replay detection (`409 REPLAY_CONFLICT`), recursive typed JSON Schema order vs. set digests (`computeSchemaDigests`), JUMBF-authenticated lineage verification (`verifyStreamLineage`, cross-checking all projected SQLite columns and tombstoned JSON metadata against verified JUMBF capsule fields), signed tombstone capsules (`tombstoneNodePayload`, logical SQLite redaction), and `evaluateShardHandoff()` (5-tuple manifest compatibility decision function).
+* **`sacp/adapters/filecoin_ucan.mjs`**: Custom JWT-shaped capability-delegation prototype (`ucan_jwt_prototype_v0`, `prototype_token_digest: "sha256:..."`) walking all parent proofs in `prf` recursively as a cycle-guarded DAG, single-schema `AgentInvocation` `EIP-712` typed-data digests (verified against official Keccak-256 and Ethereum `EIP-712` `Mail` vectors, with strict `0x` 20-byte address, 32-byte digest, safe-integer `uint256`, and receipt metadata consistency checks) signed by executor `Ed25519` keys (binding `webauthn_assertion_sha256`), software-synthesized `WebAuthn P-256` test assertions (`ASN.1 DER` <-> `IEEE P1363`, canonical low-S check, and `requireUserVerification` policy propagation), explicit `attoFIL` vs. `USDFC` spend schemas, capability-path-scoped stateful `ExecutionBudgetLedger` tracking, and 5 deterministic demo vectors in [`evidence/ucan_eip712_test_vectors.json`](evidence/ucan_eip712_test_vectors.json). Upstream UCAN 1.0 DAG-CBOR `varsig` envelopes, EVM `secp256k1` wallet signing, and hardware FIDO2 authenticator attestation are future work.
+* **`sacp/adapters/mozilla_cq.mjs`**: `cq`-inspired local knowledge-commons prototype (`propose`, `endorse`/`confirm`, `flag`, proposer/moderator-scoped `revoke`, and `trustBundle`-required `query`) synchronizing on every read/write against the latest SQLite stream snapshot, rehydrating claims strictly from signature-verified JUMBF capsules, and rejecting unsigned SQLite mutations.
 * **`sacp/adapters/embodied_rover.mjs`**: Deterministic simulated sensor-to-policy telemetry gate prototype binding structured JSON telemetry frames, fail-closed `NaN`/hazard interlocks, offline capsule buffering, and Layer C manifest-compatibility swap receipts.
-* **`verifier/verifier.html`**: Standalone single-file offline browser verifier (`WebCrypto` only, `0` external HTTP requests) with UI inputs for pinned trust bundles, expected head hashes, CAWG 1.1 uses, satisfied constraints, and archived replay timestamps.
+* **`verifier/verifier.html`**: Standalone single-file offline browser verifier (`WebCrypto` only, `0` external HTTP requests) performing stateless cryptographic signature and caveat evaluation with UI inputs for pinned trust bundles, expected head hashes, CAWG 1.1 uses, satisfied constraints, and archived replay timestamps.
 
 ## Installation & Quick Verification
 
@@ -45,7 +45,7 @@ Requires Node.js `>=24.0.0` (zero `npm install` required):
 git clone https://github.com/FreeLifeAi/sacp.git
 cd sacp
 
-# Run the full suite (63/63 assertions with headless Chrome/Chromium; 54/54 Node-only if no browser is installed)
+# Run the full suite (71/71 assertions with headless Chrome/Chromium; 60/60 Node-only if no browser is installed)
 npm test
 
 # Serve the standalone offline browser verifier on http://127.0.0.1:8792/verifier.html

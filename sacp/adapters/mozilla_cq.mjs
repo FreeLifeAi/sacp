@@ -16,10 +16,11 @@ import {
   SACP_JUMBF_UUID_HEX,
   SACP_PROTOCOL_ID,
   sha256Hex,
+  validateCoseProtectedHeaders,
   verifySacpJumbf
 } from "../jumbf.mjs";
 
-const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function verifySelfConsistentJumbfAndRow(node, expectedStreamId, expectedSeq, expectedParentHash) {
   if (!node || !(node.jumbfBytes instanceof Uint8Array) || node.jumbfBytes.byteLength === 0) {
@@ -33,6 +34,10 @@ function verifySelfConsistentJumbfAndRow(node, expectedStreamId, expectedSeq, ex
   }
   if (parsed.jumd.uuidHex !== SACP_JUMBF_UUID_HEX || parsed.capsule?.protocol !== SACP_PROTOCOL_ID) {
     return { ok: false, reason: "invalid_jumbf_protocol_or_uuid" };
+  }
+  const critCheck = validateCoseProtectedHeaders(parsed.cose.protectedHeader, parsed.cose.unprotectedHeader);
+  if (!critCheck.ok) {
+    return { ok: false, reason: critCheck.reason };
   }
   const alg = parsed.cose.protectedHeader instanceof Map ? parsed.cose.protectedHeader.get(1) : null;
   const kidBytes = parsed.cose.protectedHeader instanceof Map ? parsed.cose.protectedHeader.get(4) : null;
@@ -90,7 +95,18 @@ function verifySelfConsistentJumbfAndRow(node, expectedStreamId, expectedSeq, ex
     cap.seq !== expectedSeq ||
     node.seq !== expectedSeq ||
     (cap.parent_hash ?? null) !== expectedParentHash ||
-    (node.parent_hash ?? null) !== expectedParentHash
+    (node.parent_hash ?? null) !== expectedParentHash ||
+    (node.nonce !== undefined && node.nonce !== cap.nonce) ||
+    (node.runtime_model_id !== undefined && node.runtime_model_id !== cap.runtime_model_id) ||
+    (node.policy_bundle_hash !== undefined && node.policy_bundle_hash !== cap.policy_bundle_hash) ||
+    (node.schema_order_sha256 !== undefined && node.schema_order_sha256 !== cap.schema_order_sha256) ||
+    (node.schema_set_sha256 !== undefined && node.schema_set_sha256 !== cap.schema_set_sha256) ||
+    (node.prompt_sha256 !== undefined && node.prompt_sha256 !== cap.prompt_sha256) ||
+    (node.tool_io_sha256 !== undefined && node.tool_io_sha256 !== cap.tool_io_sha256) ||
+    (node.output_sha256 !== undefined && node.output_sha256 !== cap.output_sha256) ||
+    (node.signer_kid !== undefined && node.signer_kid !== coseKid) ||
+    (node.jumbf_sha256 !== undefined && node.jumbf_sha256 !== parsed.jumbfSha256) ||
+    (node.created_at !== undefined && node.created_at !== cap.timestamp_iso)
   ) {
     return { ok: false, reason: "sqlite_lineage_columns_tampered" };
   }
@@ -114,7 +130,30 @@ export class MozillaCqKnowledgeCommons {
     this.tamperedNodes = [];
     this.tombstonedNodes = [];
     this.tamperedClaimIds = new Set();
+    this._lastSyncedSnapshotDigest = null;
     this._rehydrateFromDag(strictRehydrate);
+  }
+
+  _computeDbSnapshotDigest() {
+    const head = this.dag.getStreamHead(this.streamId);
+    const rows = this.dag.db.prepare(
+      "SELECT seq, node_hash, purged, nonce, runtime_model_id, policy_bundle_hash, schema_order_sha256, schema_set_sha256, prompt_sha256, tool_io_sha256, output_sha256, signer_kid, jumbf_sha256, jumbf_blob, node_json, created_at FROM dag_nodes WHERE stream_id = ? ORDER BY seq ASC"
+    ).all(this.streamId);
+    const parts = [`head:${head.headHash ?? "null"}:${head.seq}`];
+    for (const r of rows) {
+      const blobBytes = r.jumbf_blob ? new Uint8Array(r.jumbf_blob) : new Uint8Array(0);
+      parts.push(
+        `${r.seq}:${r.node_hash}:${r.purged}:${r.nonce}:${r.runtime_model_id}:${r.policy_bundle_hash}:${r.schema_order_sha256}:${r.schema_set_sha256}:${r.prompt_sha256}:${r.tool_io_sha256}:${r.output_sha256}:${r.signer_kid}:${r.jumbf_sha256}:${sha256Hex(blobBytes)}:${sha256Hex(String(r.node_json ?? ""))}:${r.created_at}`
+      );
+    }
+    return sha256Hex(parts.join("|"));
+  }
+
+  _ensureSyncedWithDag() {
+    const liveDigest = this._computeDbSnapshotDigest();
+    if (liveDigest !== this._lastSyncedSnapshotDigest) {
+      this._rehydrateFromDag(false);
+    }
   }
 
   _verifyAgentIdentity(agentSigner) {
@@ -128,6 +167,10 @@ export class MozillaCqKnowledgeCommons {
   }
 
   _rehydrateFromDag(strictRehydrate = false) {
+    this.claims = new Map();
+    this.tamperedNodes = [];
+    this.tombstonedNodes = [];
+    this.tamperedClaimIds = new Set();
     const nodes = this.dag.getStreamNodes(this.streamId);
     let prevHash = null;
 
@@ -258,6 +301,7 @@ export class MozillaCqKnowledgeCommons {
         }
       }
     }
+    this._lastSyncedSnapshotDigest = this._computeDbSnapshotDigest();
   }
 
   _commitOp({ op, claimId, agentSigner, runtimeModelId, payload }) {
@@ -283,6 +327,7 @@ export class MozillaCqKnowledgeCommons {
 
   propose({ topic, statement, evidenceRefs = [], domainTags = [], agentSigner, runtimeModelId }) {
     this._verifyAgentIdentity(agentSigner);
+    this._ensureSyncedWithDag();
     const claimId = `cq-${sha256Hex(`${topic}:${statement}:${agentSigner.keyId}`).slice(0, 16)}`;
     if (this.claims.has(claimId)) {
       throw new Error(`Knowledge claim '${claimId}' already exists`);
@@ -317,11 +362,13 @@ export class MozillaCqKnowledgeCommons {
       }]
     };
     this.claims.set(claimId, record);
+    this._lastSyncedSnapshotDigest = this._computeDbSnapshotDigest();
     return { claimId, status: record.status, capsuleTx: tx };
   }
 
   endorse({ claimId, rationale, verificationDigest, agentSigner, runtimeModelId }) {
     this._verifyAgentIdentity(agentSigner);
+    this._ensureSyncedWithDag();
     const rec = this.claims.get(claimId);
     if (!rec) throw new Error(`Unknown cq claimId '${claimId}'`);
     if (rec.status === "REVOKED") throw new Error(`Cannot endorse revoked claim '${claimId}'`);
@@ -349,6 +396,7 @@ export class MozillaCqKnowledgeCommons {
       jumbfSha256: tx.jumbfSha256,
       jumbfBytes: tx.jumbfBytes
     });
+    this._lastSyncedSnapshotDigest = this._computeDbSnapshotDigest();
     return { claimId, status: rec.status, endorsementCount: rec.endorsements.length, capsuleTx: tx };
   }
 
@@ -358,6 +406,7 @@ export class MozillaCqKnowledgeCommons {
 
   flag({ claimId, reason, contradictionEvidence, agentSigner, runtimeModelId }) {
     this._verifyAgentIdentity(agentSigner);
+    this._ensureSyncedWithDag();
     const rec = this.claims.get(claimId);
     if (!rec) throw new Error(`Unknown cq claimId '${claimId}'`);
     if (rec.status === "REVOKED") throw new Error(`Claim '${claimId}' is already revoked`);
@@ -383,11 +432,13 @@ export class MozillaCqKnowledgeCommons {
       jumbfSha256: tx.jumbfSha256,
       jumbfBytes: tx.jumbfBytes
     });
+    this._lastSyncedSnapshotDigest = this._computeDbSnapshotDigest();
     return { claimId, status: rec.status, flagCount: rec.flags.length, capsuleTx: tx };
   }
 
   revoke({ claimId, reason, agentSigner, runtimeModelId }) {
     this._verifyAgentIdentity(agentSigner);
+    this._ensureSyncedWithDag();
     const rec = this.claims.get(claimId);
     if (!rec) throw new Error(`Unknown cq claimId '${claimId}'`);
 
@@ -419,13 +470,15 @@ export class MozillaCqKnowledgeCommons {
       jumbfSha256: tx.jumbfSha256,
       jumbfBytes: tx.jumbfBytes
     });
+    this._lastSyncedSnapshotDigest = this._computeDbSnapshotDigest();
     return { claimId, status: rec.status, capsuleTx: tx };
   }
 
   /**
    * Queries verified knowledge claims. Fails closed (`UNTRUSTED`) if `trustBundle` is missing,
-   * verifies full stream lineage and every JUMBF capsule in a claim's history against `trustBundle`,
-   * and derives returned `topic`, `statement`, `status`, and counts directly from verified JUMBF payloads.
+   * synchronizes against the latest SQLite stream snapshot (reflecting sibling-instance revocations
+   * or flags immediately), verifies full stream lineage and every JUMBF capsule in a claim's history
+   * against `trustBundle`, and derives returned fields directly from verified JUMBF payloads.
    */
   query({
     topic = null,
@@ -445,6 +498,8 @@ export class MozillaCqKnowledgeCommons {
         results: []
       };
     }
+
+    this._ensureSyncedWithDag();
 
     if (this.tamperedNodes.length > 0) {
       // Also verify current SQLite stream lineage so any post-load SQLite tampering is caught

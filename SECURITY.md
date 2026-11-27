@@ -12,8 +12,8 @@ Include a minimal reproduction script or byte fixture, the affected Node.js or b
 
 | Version | Supported | Runtime Floor |
 | :--- | :--- | :--- |
-| `0.1.1` | Yes | Node.js `>=24.0.0`, Evergreen Browser `WebCrypto` |
-| `0.1.0` | Superseded by `0.1.1` | Upgrade required |
+| `0.1.2` | Yes | Node.js `>=24.0.0`, Evergreen Browser `WebCrypto` |
+| `0.1.0` - `0.1.1` | Superseded by `0.1.2` | Upgrade required |
 
 ## Explicit Cryptographic and Operational Threat-Model Boundaries
 
@@ -28,7 +28,7 @@ Callers integrating `SACP` must account for the following verification boundarie
 3. **Logical SQLite Tombstone Redaction vs. Physical Media Erasure**:
    `SacpCasDag.tombstoneNodePayload()` replaces stored capsule payloads in SQLite with a signed tombstone JUMBF capsule (`sacp.tombstone.v1`) so hash-chain continuity remains verifiable after retention deletion. Updating SQLite rows performs logical store redaction only; it does not sanitize historical SSD flash pages, uncheckpointed WAL segments prior to checkpoint/vacuum, OS swap files, filesystem snapshots, or external backups.
 
-4. **Standalone Carrier and Capability Prototype Scope (`v0.1.1`)**:
+4. **Standalone Carrier, Browser Verifier, and Capability Prototype Scope (`v0.1.2`)**:
    - `SACP_CARRIER_STATUS` is `experimental_standalone_sacp_jumbf_cose_profile`: capsules pack `jumd`, `cbor`, and `cose` boxes inside an ISO/IEC 19566-5:2023 `jumb` superbox using a project UUID, rather than a full C2PA 2.5 Manifest Store validated by third-party C2PA media SDKs.
-   - `sacp/adapters/filecoin_ucan.mjs` implements `ucan_jwt_prototype_v0` capability chains, single-schema `AgentInvocation` EIP-712 digests signed by executor Ed25519 keys, stateful in-process `ExecutionBudgetLedger` tracking, and software-synthesized `P-256` WebAuthn test assertions in repository fixtures (not hardware-attested FIDO2 authenticators or upstream UCAN 1.0 `varsig` envelopes).
+   - `sacp/adapters/filecoin_ucan.mjs` implements `ucan_jwt_prototype_v0` capability chains, single-schema `AgentInvocation` EIP-712 digests signed by executor Ed25519 keys, stateful in-process capability-path `ExecutionBudgetLedger` tracking (in Node; `verifier/verifier.html` performs stateless cryptographic and caveat evaluation only), and software-synthesized `P-256` WebAuthn test assertions in repository fixtures (not hardware-attested FIDO2 authenticators or upstream UCAN 1.0 `varsig` envelopes).
    - `sacp/cas_dag.mjs` `evaluateShardHandoff()` is a deterministic 5-tuple manifest compatibility decision function, and `sacp/adapters/embodied_rover.mjs` is a deterministic simulated telemetry and safety-policy gate prototype.

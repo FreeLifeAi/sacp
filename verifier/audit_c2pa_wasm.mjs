@@ -224,7 +224,7 @@ export async function runAdobeC2paWasmAudit(outputPath = DEFAULT_OUT) {
       jsonlStreamHandlerPresentInWasm: hasJsonlHandler,
       c2paCheckpointSentinelParserPresent: hasC2paCheckpointSentinel,
       exportedReaderEntrypoints: exportedFunctionNames.filter(n => /reader|manifest|verify|from_stream|jumbf/i.test(n)).slice(0, 25),
-      empiricalFinding: `Static WebAssembly compilation and .rodata inspection of @contentauth/c2pa-web (${wasmBytes.byteLength} bytes) identifies media/container asset_io module strings (JPEG, PNG, BMFF, PDF, GIF, TIFF, RIFF) and zero application/jsonl or application/x-ndjson stream strings. SACP v0.1.1 ships an experimental standalone ISO/IEC 19566-5:2023 JUMBF + COSE_Sign1 profile (experimental_standalone_sacp_jumbf_cose_profile) with a ${sacpVerifierHtmlByteLength}-byte zero-dependency WebCrypto HTML verifier.`
+      empiricalFinding: `Static WebAssembly compilation and .rodata inspection of @contentauth/c2pa-web (${wasmBytes.byteLength} bytes) identifies media/container asset_io module strings (JPEG, PNG, BMFF, PDF, GIF, TIFF, RIFF) and zero application/jsonl or application/x-ndjson stream strings. SACP v0.1.2 ships an experimental standalone ISO/IEC 19566-5:2023 JUMBF + COSE_Sign1 profile (experimental_standalone_sacp_jumbf_cose_profile) with a ${sacpVerifierHtmlByteLength}-byte zero-dependency WebCrypto HTML verifier.`
     }
   };
 

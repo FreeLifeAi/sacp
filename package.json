@@ -1,6 +1,6 @@
 {
   "name": "@freelifeai/sacp",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Sovereign Agent Capsule Protocol (SACP): zero-dependency RFC 8949 canonical CBOR and strict IPLD DAG-CBOR, standalone ISO/IEC 19566-5 JUMBF/COSE_Sign1 Ed25519 capsules, atomic SQLite CAS causal DAG, capability-delegation receipts, and offline WebCrypto verifier.",
   "license": "Apache-2.0",
   "type": "module",

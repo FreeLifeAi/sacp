@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SACP Open Verifier (v0.1.1) - Offline JUMBF + CBOR + CAWG 1.1 + Capability Receipts</title>
+  <title>SACP Open Verifier (v0.1.2) - Offline JUMBF + CBOR + CAWG 1.1 + Capability Receipts</title>
   <style>
     :root {
       --bg: #0a0e16;
@@ -68,8 +68,8 @@
   <main>
     <section class="card">
       <div class="tag">Apache-2.0 Open Protocol Layer | Zero Network Calls | Stock Browser WebCrypto</div>
-      <h1>Sovereign Agent Capsule Protocol (SACP v0.1.1) - Standalone Offline Verifier</h1>
-      <p class="sub">Verifies standalone ISO/IEC 19566-5:2023 JUMBF superboxes (<code>experimental_standalone_sacp_jumbf_cose_profile</code>), RFC 8949 Canonical CBOR, W3C <code>did:key:z6Mk...</code>, RFC 9052 COSE_Sign1 Ed25519, fail-closed CAWG 1.1 namespaced permissions, capability-delegation receipts (<code>ucan_jwt_prototype_v0</code> + EIP-712 + WebAuthn P-256), and simulated rover telemetry chains offline. Unanchored capsules without a pinned trust bundle fail closed as <code>UNTRUSTED</code>.</p>
+      <h1>Sovereign Agent Capsule Protocol (SACP v0.1.2) - Standalone Offline Verifier</h1>
+      <p class="sub">Verifies standalone ISO/IEC 19566-5:2023 JUMBF superboxes (<code>experimental_standalone_sacp_jumbf_cose_profile</code>), RFC 8949 Canonical CBOR, W3C <code>did:key:z6Mk...</code>, RFC 9052 COSE_Sign1 Ed25519 (with strict <code>crit</code> header enforcement), fail-closed CAWG 1.1 namespaced permissions, capability-delegation receipts (<code>ucan_jwt_prototype_v0</code> + EIP-712 + WebAuthn P-256; stateless signature and caveat evaluation at evaluation time without persistent replay/spend ledger admission), and simulated rover telemetry chains offline. Unanchored capsules without a pinned trust bundle fail closed as <code>UNTRUSTED</code>.</p>
 
       <div class="controls">
         <div class="field" style="grid-column: 1 / -1;">
@@ -118,13 +118,16 @@
     const SACP_CARRIER_STATUS = "experimental_standalone_sacp_jumbf_cose_profile";
     const SACP_JUMBF_UUID_HEX = "f1ee11fe5ac04c2a9a110000005ac001";
     const UCAN_PROTOTYPE_TOKEN_FORMAT = "ucan_jwt_prototype_v0";
-    const SUPPORTED_SPEND_ASSETS = Object.freeze({ attoFIL: true, USDFC: true });
+    const SUPPORTED_SPEND_ASSETS = Object.freeze({
+      attoFIL: Object.freeze({ asset: "attoFIL", kind: "native", chainId: 314, decimals: 18 }),
+      USDFC: Object.freeze({ asset: "USDFC", kind: "erc20", chainId: 314, decimals: 18 })
+    });
     const COSE_ALG_EDDSA = -8;
     const MAX_UINT256 = (1n << 256n) - 1n;
     const P256_CURVE_ORDER_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
     const P256_HALF_ORDER_N = P256_CURVE_ORDER_N >> 1n;
     const textEncoder = new TextEncoder();
-    const textDecoder = new TextDecoder("utf-8", { fatal: true });
+    const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
     const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
     const B58_MAP = new Map([...B58_ALPHABET].map((c, i) => [c, BigInt(i)]));
@@ -396,6 +399,9 @@
           return;
         }
         if (typeof v === "string") {
+          if (!v.isWellFormed()) {
+            throw new TypeError("CBOR string contains ill-formed UTF-16 lone surrogate");
+          }
           const u = textEncoder.encode(v);
           chunks.push(encodeTypeAndLen(3, u.length), u);
           return;
@@ -493,7 +499,7 @@
             if (typeof k !== "string") nonStr = true;
             pairs.push([k, next()]);
           }
-          if (nonStr && preserveNumericKeysAsMap) return new Map(pairs);
+          if (preserveNumericKeysAsMap) return new Map(pairs);
           const o = {};
           for (const [k, v] of pairs) {
             const ks = String(k);
@@ -539,6 +545,44 @@
     window.sacpDecodeCborHex = function sacpDecodeCborHex(hex, opts = {}) {
       return decodeCbor(hexToBytes(hex), opts);
     };
+    window.sacpEncodeCanonicalCborHex = function sacpEncodeCanonicalCborHex(value) {
+      return bytesToHex(encodeCanonicalCbor(value));
+    };
+
+    function validateCoseProtectedHeaders(protMap, unprotectedHeader = null) {
+      if (!(protMap instanceof Map)) {
+        return { ok: false, reason: "malformed_cose_protected_header_map" };
+      }
+      if (unprotectedHeader && typeof unprotectedHeader === "object" && Object.hasOwn(unprotectedHeader, "2")) {
+        return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+      }
+      if (protMap.has(2)) {
+        const crit = protMap.get(2);
+        if (!Array.isArray(crit) || crit.length === 0) {
+          return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+        }
+        const seen = new Set();
+        for (const label of crit) {
+          const validType =
+            (typeof label === "number" && Number.isSafeInteger(label)) ||
+            (typeof label === "string" && label.length > 0);
+          if (!validType || seen.has(label) || !protMap.has(label)) {
+            return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+          }
+          if (label !== 1 && label !== 3 && label !== 4) {
+            return { ok: false, reason: "unsupported_or_malformed_cose_crit_header" };
+          }
+          seen.add(label);
+        }
+      }
+      if (protMap.has(3)) {
+        const ct = protMap.get(3);
+        if (ct !== "application/cbor" && ct !== "application/sacp+cbor" && ct !== 60) {
+          return { ok: false, reason: "unsupported_cose_content_type" };
+        }
+      }
+      return { ok: true };
+    }
 
     // ========================================================================
     // 3. ISO/IEC 19566-5:2023 JUMBF Verifier (`window.verifySacpJumbfHex`)
@@ -694,6 +738,10 @@
         }
 
         const protMap = decodeCbor(protectedBytes, { strictCanonical: true, preserveNumericKeysAsMap: true });
+        const critCheck = validateCoseProtectedHeaders(protMap, unprotectedHeader);
+        if (!critCheck.ok) {
+          return failEarly(critCheck.reason);
+        }
         const alg = protMap instanceof Map ? protMap.get(1) : null;
         if (alg !== COSE_ALG_EDDSA) {
           return failEarly("unsupported_cose_alg");
@@ -860,7 +908,22 @@
     }
 
     function u256Word(v) {
-      const n = BigInt(v);
+      let n;
+      if (typeof v === "bigint") {
+        n = v;
+      } else if (typeof v === "number") {
+        if (!Number.isSafeInteger(v) || Object.is(v, -0)) {
+          throw new TypeError("EIP-712 uint256 number must be a safe integer");
+        }
+        n = BigInt(v);
+      } else if (typeof v === "string") {
+        if (!/^[0-9]+$/.test(v)) {
+          throw new TypeError("EIP-712 uint256 string must be a base-10 unsigned integer");
+        }
+        n = BigInt(v);
+      } else {
+        throw new TypeError("EIP-712 uint256 requires bigint, safe integer, or decimal string");
+      }
       if (n < 0n || n > MAX_UINT256) throw new RangeError("uint256 out of bounds");
       let rem = n;
       const out = new Uint8Array(32);
@@ -868,15 +931,49 @@
       return out;
     }
 
-    function computeEip712Digest({ tokenDigest, nonce, resource, action, toolName, spendAsset, spendAmount, inputSha256Hex, outputSha256Hex, expiresAtUnix }) {
+    function computeEip712Digest({
+      chainId = 314,
+      verifyingContract = "0x5ac0000000000000000000000000000000000314",
+      tokenDigest,
+      nonce,
+      resource,
+      action,
+      toolName,
+      spendAsset,
+      spendAmount,
+      inputSha256Hex,
+      outputSha256Hex,
+      expiresAtUnix
+    }) {
+      if (typeof tokenDigest !== "string" || !tokenDigest.length) {
+        throw new TypeError("computeEip712Digest requires non-empty string tokenDigest");
+      }
+      if (typeof nonce !== "string" || !nonce.length) {
+        throw new TypeError("computeEip712Digest requires non-empty string nonce");
+      }
+      if (typeof resource !== "string" || typeof action !== "string" || typeof toolName !== "string") {
+        throw new TypeError("computeEip712Digest requires string resource, action, and toolName");
+      }
+      if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
+        throw new TypeError("Unsupported spendAsset");
+      }
+      if (typeof verifyingContract !== "string" || !/^0x[0-9a-fA-F]{40}$/.test(verifyingContract)) {
+        throw new TypeError("EIP-712 verifyingContract must be a 0x-prefixed 20-byte hex address");
+      }
+      if (typeof inputSha256Hex !== "string" || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(inputSha256Hex)) {
+        throw new TypeError("EIP-712 inputSha256 must be an exact 32-byte (64-hex-char) digest");
+      }
+      if (typeof outputSha256Hex !== "string" || !/^(?:0x)?[0-9a-fA-F]{64}$/.test(outputSha256Hex)) {
+        throw new TypeError("EIP-712 outputSha256 must be an exact 32-byte (64-hex-char) digest");
+      }
       const domType = keccak256Bytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
       const cWord = new Uint8Array(32);
-      cWord.set(hexToBytes("5ac0000000000000000000000000000000000314"), 12);
+      cWord.set(hexToBytes(verifyingContract.slice(2)), 12);
       const domSep = keccak256Bytes(concatChunks([
         domType,
         keccak256Bytes("FreeLife.SACP.UCAN.Bridge"),
         keccak256Bytes("1"),
-        u256Word(314n),
+        u256Word(chainId),
         cWord
       ]));
       const invType = keccak256Bytes("AgentInvocation(string tokenDigest,string nonce,string resource,string action,string toolName,string spendAsset,uint256 spendAmount,bytes32 inputSha256,bytes32 outputSha256,uint256 expiresAtUnix)");
@@ -889,12 +986,20 @@
         keccak256Bytes(toolName),
         keccak256Bytes(spendAsset),
         u256Word(spendAmount),
-        hexToBytes(String(inputSha256Hex).replace(/^0x/i, "").padStart(64, "0")),
-        hexToBytes(String(outputSha256Hex).replace(/^0x/i, "").padStart(64, "0")),
+        hexToBytes(inputSha256Hex.replace(/^0x/i, "")),
+        hexToBytes(outputSha256Hex.replace(/^0x/i, "")),
         u256Word(expiresAtUnix)
       ]));
-      return keccak256Bytes(concatChunks([new Uint8Array([0x19, 0x01]), domSep, structHash]));
+      const digestBytes = keccak256Bytes(concatChunks([new Uint8Array([0x19, 0x01]), domSep, structHash]));
+      return {
+        schemaScope: "single_schema_eip712_digest_prototype",
+        domainSeparatorHex: "0x" + bytesToHex(domSep),
+        structHashHex: "0x" + bytesToHex(structHash),
+        digestBytes,
+        digestHex: "0x" + bytesToHex(digestBytes)
+      };
     }
+    window.sacpComputeEip712Digest = computeEip712Digest;
 
     function hasPathTraversal(uriStr) {
       if (typeof uriStr !== "string" || !uriStr.length || uriStr.includes("..")) return true;
@@ -998,11 +1103,18 @@
       trustedWebAuthnPublicKeyJwk = null,
       expectedRpId = "sacp.freelifeai.local",
       expectedOrigin = "https://sacp.freelifeai.local",
-      evalUnixSeconds = Math.floor(Date.now() / 1000)
+      evalUnixSeconds = Math.floor(Date.now() / 1000),
+      requireUserVerification = false
     }) {
       try {
         if (!receipt || !receipt.invocation || !receipt.eip712) {
           return { valid: false, decision: "DENY", reason: "malformed_receipt" };
+        }
+        if (typeof requireUserVerification !== "boolean") {
+          return { valid: false, decision: "DENY", reason: "invalid_require_user_verification_option" };
+        }
+        if (receipt.token_format !== undefined && receipt.token_format !== UCAN_PROTOTYPE_TOKEN_FORMAT) {
+          return { valid: false, decision: "DENY", reason: "unsupported_or_tampered_token_format" };
         }
         if (!trustedRootDid || typeof trustedRootDid !== "string") {
           return { valid: false, decision: "UNTRUSTED", reason: "missing_trusted_root_did" };
@@ -1098,6 +1210,15 @@
         if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
           return { valid: false, decision: "DENY", reason: "unsupported_spend_asset" };
         }
+        const assetMeta = SUPPORTED_SPEND_ASSETS[spendAsset];
+        if (
+          (inv.spend_asset_kind !== undefined && inv.spend_asset_kind !== assetMeta.kind) ||
+          (inv.spend_chain_id !== undefined && inv.spend_chain_id !== assetMeta.chainId) ||
+          (inv.spend_decimals !== undefined && inv.spend_decimals !== assetMeta.decimals) ||
+          (spendAsset !== "attoFIL" && inv.spend_atto_fil !== undefined)
+        ) {
+          return { valid: false, decision: "DENY", reason: "inconsistent_invocation_spend_metadata" };
+        }
         if (
           spendAsset === "attoFIL" &&
           inv.spend_amount !== undefined &&
@@ -1113,7 +1234,17 @@
           if (rawSpend === undefined || rawSpend === null || typeof rawSpend === "boolean") {
             return { valid: false, decision: "DENY", reason: "invalid_spend" };
           }
-          spendBig = BigInt(rawSpend);
+          if (typeof rawSpend === "number" && (!Number.isSafeInteger(rawSpend) || Object.is(rawSpend, -0))) {
+            return { valid: false, decision: "DENY", reason: "invalid_spend" };
+          }
+          const decStr = String(rawSpend);
+          if (!/^[0-9]+$/.test(decStr)) {
+            return { valid: false, decision: "DENY", reason: "invalid_spend" };
+          }
+          spendBig = BigInt(decStr);
+          if (decStr !== spendBig.toString()) {
+            return { valid: false, decision: "DENY", reason: "invalid_spend" };
+          }
         } catch {
           return { valid: false, decision: "DENY", reason: "invalid_spend" };
         }
@@ -1143,7 +1274,7 @@
         });
         if (!satisfied) return { valid: false, decision: "DENY", reason: failReason };
 
-        const digestBytes = computeEip712Digest({
+        const recomputedEip712 = computeEip712Digest({
           tokenDigest: leaf.prototype_token_digest,
           nonce: inv.nonce,
           resource: inv.resource,
@@ -1155,14 +1286,23 @@
           outputSha256Hex: inv.output_sha256,
           expiresAtUnix: leaf.payload.exp
         });
-        const expectedDigestHex = "0x" + bytesToHex(digestBytes);
+        const digestBytes = recomputedEip712.digestBytes;
+        const expectedDigestHex = recomputedEip712.digestHex;
         if (expectedDigestHex !== receipt.eip712.digest) {
           return { valid: false, decision: "DENY", reason: "eip712_digest_tampered" };
+        }
+        if (
+          (receipt.eip712.domain_separator !== undefined && receipt.eip712.domain_separator !== recomputedEip712.domainSeparatorHex) ||
+          (receipt.eip712.struct_hash !== undefined && receipt.eip712.struct_hash !== recomputedEip712.structHashHex) ||
+          (receipt.eip712.schema_scope !== undefined && receipt.eip712.schema_scope !== recomputedEip712.schemaScope)
+        ) {
+          return { valid: false, decision: "DENY", reason: "tampered_eip712_domain_or_struct_metadata" };
         }
 
         // Enforce mandatory WebAuthn policy from root facts or caller pin BEFORE allowing stripped passkeys!
         const rootShas = new Set();
         let rootRequiresWa = false;
+        let rootRequiresUv = false;
         for (const rNode of rootNodes) {
           if (Array.isArray(rNode.payload.fct)) {
             for (const f of rNode.payload.fct) {
@@ -1172,6 +1312,10 @@
                   if (f.require_webauthn !== false) rootRequiresWa = true;
                 }
                 if (f.require_webauthn === true) rootRequiresWa = true;
+                if (f.require_uv === true || f.require_user_verification === true) {
+                  rootRequiresUv = true;
+                  rootRequiresWa = true;
+                }
               }
             }
           }
@@ -1185,7 +1329,8 @@
           return { valid: false, decision: "DENY", reason: "conflicting_pinned_webauthn_keys" };
         }
         const expectedWebAuthnSha = callerWebAuthnSha || rootWebAuthnSha;
-        const webauthnRequired = Boolean(expectedWebAuthnSha || rootRequiresWa);
+        const effectiveRequireUv = Boolean(requireUserVerification || rootRequiresUv);
+        const webauthnRequired = Boolean(expectedWebAuthnSha || rootRequiresWa || effectiveRequireUv);
 
         if (webauthnRequired && !receipt.webauthn_p256_assertion) {
           return { valid: false, decision: "DENY", reason: "missing_required_webauthn_assertion" };
@@ -1222,6 +1367,9 @@
           }
           if ((authData[32] & 0x01) === 0) {
             return { valid: false, decision: "DENY", reason: "user_presence_flag_missing" };
+          }
+          if (effectiveRequireUv && (authData[32] & 0x04) === 0) {
+            return { valid: false, decision: "DENY", reason: "user_verification_flag_missing" };
           }
 
           const clientDataBytes = b64uToBytes(wa.clientDataJSONB64u);
@@ -1262,6 +1410,7 @@
           valid: true,
           decision: "ALLOW",
           reason: webauthnVerified ? "ucan_eip712_and_webauthn_verified" : "ucan_eip712_verified_no_webauthn",
+          verificationScope: "stateless_signature_and_caveat_verification",
           tokenFormat: UCAN_PROTOTYPE_TOKEN_FORMAT,
           prototypeTokenDigest: leaf.prototype_token_digest,
           webauthnVerified

@@ -1,6 +1,6 @@
 {
   "schema": "freelife.sacp.adobe_c2pa_wasm_audit.v2",
-  "auditedAtUtc": "2026-11-27T03:18:43.948Z",
+  "auditedAtUtc": "2026-11-27T05:00:02.513Z",
   "probeEnvConfigured": false,
   "probeDirPresent": false,
   "sourceMode": "readonly_npm_cacache_tarball_in_memory",
@@ -67,8 +67,8 @@
   },
   "sacpStandaloneVerifierHtml": {
     "relativePath": "verifier/verifier.html",
-    "byteSize": 67393,
-    "sha256": "5987b6c0096d22cfb84f38b36e49a94771b271e8eca72a4877afb4610a040688"
+    "byteSize": 74613,
+    "sha256": "d72171f365073be7be02c9c33be6dea16acacda76ba125b2755dbc43b0ebe90b"
   },
   "mediaAndMimeSupport": {
     "detectedRustAssetIoModules": [
@@ -122,6 +122,6 @@
       "wasmreader_manifestStore",
       "wasmreader_resourceToBytes"
     ],
-    "empiricalFinding": "Static WebAssembly compilation and .rodata inspection of @contentauth/c2pa-web (9169969 bytes) identifies media/container asset_io module strings (JPEG, PNG, BMFF, PDF, GIF, TIFF, RIFF) and zero application/jsonl or application/x-ndjson stream strings. SACP v0.1.1 ships an experimental standalone ISO/IEC 19566-5:2023 JUMBF + COSE_Sign1 profile (experimental_standalone_sacp_jumbf_cose_profile) with a 67393-byte zero-dependency WebCrypto HTML verifier."
+    "empiricalFinding": "Static WebAssembly compilation and .rodata inspection of @contentauth/c2pa-web (9169969 bytes) identifies media/container asset_io module strings (JPEG, PNG, BMFF, PDF, GIF, TIFF, RIFF) and zero application/jsonl or application/x-ndjson stream strings. SACP v0.1.2 ships an experimental standalone ISO/IEC 19566-5:2023 JUMBF + COSE_Sign1 profile (experimental_standalone_sacp_jumbf_cose_profile) with a 74613-byte zero-dependency WebCrypto HTML verifier."
   }
 }

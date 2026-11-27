@@ -9,9 +9,69 @@
 import { createHash } from "node:crypto";
 
 const textEncoder = new TextEncoder();
-const textDecoder = new TextDecoder("utf-8", { fatal: true });
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export const DAG_CBOR_CID_TAG = 42;
+
+function assertWellFormedUtf16String(str, context = "CBOR text string") {
+  if (typeof str !== "string" || !str.isWellFormed()) {
+    throw new TypeError(`${context} contains ill-formed UTF-16 lone surrogate code units`);
+  }
+}
+
+function readMinimalUnsignedVarint(u8, startOffset) {
+  if (startOffset >= u8.length) {
+    throw new TypeError("Truncated unsigned varint in binary CID");
+  }
+  let value = 0n;
+  let shift = 0n;
+  let idx = startOffset;
+  while (true) {
+    if (idx >= u8.length) {
+      throw new TypeError("Unterminated unsigned varint in binary CID");
+    }
+    if (shift >= 63n) {
+      throw new TypeError("Unsigned varint overflow in binary CID");
+    }
+    const b = u8[idx++];
+    if (b < 0x80) {
+      if (b === 0 && shift > 0n) {
+        throw new TypeError("Non-minimal unsigned varint in binary CID");
+      }
+      value |= BigInt(b) << shift;
+      return { value, nextOffset: idx };
+    }
+    value |= BigInt(b & 0x7f) << shift;
+    shift += 7n;
+  }
+}
+
+function validateBinaryCidBytes(cidBytes) {
+  // CIDv0: bare multihash sha2-256 (0x12), 32-byte length (0x20), followed by 32 digest bytes = 34 bytes total
+  if (cidBytes.byteLength === 34 && cidBytes[0] === 0x12 && cidBytes[1] === 0x20) {
+    return;
+  }
+  if (cidBytes[0] === 0x12) {
+    throw new TypeError(`Invalid binary CIDv0 byte length ${cidBytes.byteLength} (expected 34 bytes)`);
+  }
+  // CIDv1: <version=1 varint><multicodec varint><multihash-code varint><multihash-len >= 1 varint><digest bytes>
+  const ver = readMinimalUnsignedVarint(cidBytes, 0);
+  if (ver.value !== 1n) {
+    throw new TypeError(`Unsupported or malformed binary CID version ${ver.value.toString()} in DAG-CBOR tag 42`);
+  }
+  const codec = readMinimalUnsignedVarint(cidBytes, ver.nextOffset);
+  const mhCode = readMinimalUnsignedVarint(cidBytes, codec.nextOffset);
+  const mhLen = readMinimalUnsignedVarint(cidBytes, mhCode.nextOffset);
+  if (mhLen.value < 1n) {
+    throw new TypeError("Binary CIDv1 multihash digest length in DAG-CBOR tag 42 must be >= 1 byte");
+  }
+  const remaining = cidBytes.byteLength - mhLen.nextOffset;
+  if (BigInt(remaining) !== mhLen.value) {
+    throw new TypeError(
+      `Binary CIDv1 multihash length mismatch: header declared ${mhLen.value.toString()} byte(s), got ${remaining}`
+    );
+  }
+}
 
 export function compareBytesLexicographic(a, b) {
   const len = Math.min(a.length, b.length);
@@ -57,6 +117,7 @@ export class DagCborCid {
     if (cidBytes[0] === 0x00) {
       throw new TypeError("DagCborCid expects raw binary CID bytes without leading 0x00 multibase prefix");
     }
+    validateBinaryCidBytes(cidBytes);
     this.bytes = new Uint8Array(cidBytes);
     Object.freeze(this);
   }
@@ -228,6 +289,7 @@ function encodeItem(value, chunks) {
     return;
   }
   if (typeof value === "string") {
+    assertWellFormedUtf16String(value, "Canonical CBOR text string");
     const utf8 = textEncoder.encode(value);
     chunks.push(encodeTypeAndLength(3, utf8.length));
     chunks.push(utf8);
@@ -419,7 +481,7 @@ export function decodeCbor(inputBytes, options = {}) {
         const v = decodeNext();
         entries.push([k, v]);
       }
-      if (hasNonStringKey && preserveNumericKeysAsMap) {
+      if (preserveNumericKeysAsMap) {
         return new Map(entries);
       }
       const obj = {};
@@ -530,7 +592,10 @@ function encodeDagItem(value, chunks) {
     if (!Number.isFinite(value)) {
       throw new TypeError(`DAG-CBOR forbids non-finite number: ${String(value)}`);
     }
-    if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
+    if (Object.is(value, -0)) {
+      throw new TypeError("DAG-CBOR forbids negative zero (-0); normalize to 0");
+    }
+    if (Number.isSafeInteger(value)) {
       if (value >= 0) {
         chunks.push(encodeTypeAndLength(0, value));
       } else {
@@ -543,6 +608,7 @@ function encodeDagItem(value, chunks) {
     return;
   }
   if (typeof value === "string") {
+    assertWellFormedUtf16String(value, "Canonical CBOR text string");
     const utf8 = textEncoder.encode(value);
     chunks.push(encodeTypeAndLength(3, utf8.length));
     chunks.push(utf8);
@@ -578,6 +644,7 @@ function encodeDagItem(value, chunks) {
       if (typeof k !== "string") {
         throw new TypeError(`DAG-CBOR map keys must be strings (got ${typeof k})`);
       }
+      assertWellFormedUtf16String(k, "DAG-CBOR map key");
       if (v === undefined) {
         throw new TypeError(`DAG-CBOR forbids undefined value for map key '${k}'`);
       }
@@ -616,6 +683,7 @@ function encodeDagItem(value, chunks) {
     const keys = Object.keys(value);
     const entries = [];
     for (const k of keys) {
+      assertWellFormedUtf16String(k, "DAG-CBOR object key");
       const v = value[k];
       if (v === undefined) {
         throw new TypeError(`DAG-CBOR forbids undefined value for object key '${k}'`);
@@ -825,6 +893,9 @@ export function decodeDagCbor(inputBytes) {
         offset += 8;
         if (!Number.isFinite(val)) {
           throw new TypeError("DAG-CBOR forbids NaN and Infinity in float64");
+        }
+        if (Object.is(val, -0)) {
+          throw new TypeError("DAG-CBOR forbids negative zero float64 (0xfb8000000000000000)");
         }
         return val;
       }

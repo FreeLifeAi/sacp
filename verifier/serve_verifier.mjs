@@ -38,7 +38,7 @@ export async function startOpenVerifierServer({
 
 if (import.meta.url === `file://${process.argv[1]}`) {
   const s = await startOpenVerifierServer();
-  console.log(`[SACP Open Verifier — Apache-2.0] Listening on ${s.url}`);
+  console.log(`[SACP Open Verifier - Apache-2.0] Listening on ${s.url}`);
   process.on("SIGINT", async () => { await s.close(); process.exit(0); });
   process.on("SIGTERM", async () => { await s.close(); process.exit(0); });
 }
