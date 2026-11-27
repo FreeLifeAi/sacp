@@ -1,0 +1,123 @@
+{
+  "schema": "freelife.sacp.adobe_c2pa_wasm_audit.v1",
+  "auditedAtUtc": "2026-11-26T23:38:23.581Z",
+  "probeEnvConfigured": false,
+  "probeDirPresent": false,
+  "sourceMode": "readonly_npm_cacache_tarball_in_memory",
+  "packageName": "@contentauth/c2pa-web",
+  "packageVersion": "0.17.2",
+  "rustCoreHint": "c2pa-rs (wasm32-unknown-unknown)",
+  "wasmBinary": {
+    "filename": "c2pa_bg.wasm",
+    "byteSize": 9169969,
+    "sizeMegabytes": 8.7452,
+    "sha256": "320d66fe6d76cadad3de22733fe8301236608e193eed74b2d53e6e65a0b23c33",
+    "exportCount": 60,
+    "exportKinds": {
+      "memory": 1,
+      "function": 56,
+      "global": 2,
+      "table": 1
+    },
+    "importCount": 123,
+    "importKinds": {
+      "function": 123
+    },
+    "sampleExports": [
+      "memory:memory",
+      "function:__wbg_wasmbuilder_free",
+      "function:__wbg_wasmcontext_free",
+      "function:__wbg_wasmreader_free",
+      "function:__wbg_wasmsigner_free",
+      "function:encodeSignerPayload",
+      "function:run",
+      "function:wasmbuilder_addAction",
+      "function:wasmbuilder_addAssertion",
+      "function:wasmbuilder_addIngredient",
+      "function:wasmbuilder_addIngredientFromBlob",
+      "function:wasmbuilder_addRedaction",
+      "function:wasmbuilder_addResourceFromBlob",
+      "function:wasmbuilder_filterActionsAndIngredientsAt",
+      "function:wasmbuilder_filterActionsAt",
+      "function:wasmbuilder_filterIngredientsAt",
+      "function:wasmbuilder_fromArchive",
+      "function:wasmbuilder_fromArchiveWithContext",
+      "function:wasmbuilder_fromJson",
+      "function:wasmbuilder_fromJsonWithContext"
+    ],
+    "sampleImports": [
+      "./c2pa_bg.js.__wbg_wasmreader_new:function",
+      "./c2pa_bg.js.__wbg_length_d4bdea10311bd9cf:function",
+      "./c2pa_bg.js.__wbg_instanceof_Map_b2611749102d7ba3:function",
+      "./c2pa_bg.js.__wbg_new_typed_b01cb72a8af741a3:function",
+      "./c2pa_bg.js.__wbg_get_unchecked_288889d017702237:function",
+      "./c2pa_bg.js.__wbg_set_bea140a88be9b277:function",
+      "./c2pa_bg.js.__wbg_call_187d372bd5fdd4aa:function",
+      "./c2pa_bg.js.__wbg_set_6ae97e73113c4f0b:function",
+      "./c2pa_bg.js.__wbg_instanceof_Promise_e1dc6893aa1ece28:function",
+      "./c2pa_bg.js.__wbg_new_227d7c05414eb861:function",
+      "./c2pa_bg.js.__wbg_stack_3b0d974bbf31e44f:function",
+      "./c2pa_bg.js.__wbg_error_757e9472f8410341:function",
+      "./c2pa_bg.js.__wbg_get_6c896e0571ddae51:function",
+      "./c2pa_bg.js.__wbg_get_with_ref_key_6412cf3094599694:function",
+      "./c2pa_bg.js.__wbg_set_6be42768c690e380:function"
+    ]
+  },
+  "mediaAndMimeSupport": {
+    "detectedRustAssetIoModules": [
+      "bmff",
+      "gif",
+      "jpeg",
+      "jpegxl",
+      "pdf",
+      "png",
+      "riff",
+      "tiff"
+    ],
+    "supportedMimeStringsInRodata": [
+      "image/jpeg",
+      "image/png",
+      "image/webp",
+      "image/gif",
+      "image/tiff",
+      "image/jxl",
+      "image/svg+xml",
+      "application/pdf",
+      "video/mp4",
+      "audio/mpeg",
+      "audio/wav",
+      "application/c2pa"
+    ],
+    "unsupportedAgentStreamMimes": [
+      "application/jsonl",
+      "application/x-ndjson"
+    ]
+  },
+  "behavioralTestResult": {
+    "testedInputFormats": [
+      "application/jsonl",
+      "application/x-ndjson",
+      "ISO/IEC 19566-5 JUMBF (freelife.sacp.v1)"
+    ],
+    "wasmCompilesCleanlyInNodeV24": true,
+    "jsonlStreamHandlerPresentInWasm": false,
+    "c2paCheckpointSentinelParserPresent": false,
+    "exportedReaderEntrypoints": [
+      "__wbg_wasmreader_free",
+      "wasmbuilder_signAndGetManifestBytes",
+      "wasmbuilder_updateManifestProperty",
+      "wasmreader_activeLabel",
+      "wasmreader_activeManifest",
+      "wasmreader_crJson",
+      "wasmreader_fromBlob",
+      "wasmreader_fromBlobFragment",
+      "wasmreader_fromBlobFragmentWithContext",
+      "wasmreader_fromBlobWithContext",
+      "wasmreader_fromBytes",
+      "wasmreader_json",
+      "wasmreader_manifestStore",
+      "wasmreader_resourceToBytes"
+    ],
+    "empiricalFinding": "Official @contentauth/c2pa-web WASM compiles media/container asset_io handlers (JPEG, PNG, BMFF/MP4, PDF, WebP, GIF, TIFF, RIFF, SVG, ID3) and has zero application/jsonl or append-only agent causal-DAG CAS handlers. SACP therefore carries agent causal capsules inside standard ISO/IEC 19566-5:2023 JUMBF superboxes (c2pa_carried_extension_superbox) verified in <20 KB of zero-dependency WebCrypto."
+  }
+}

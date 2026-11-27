@@ -1,0 +1,19 @@
+{
+  "name": "@freelifeai/sacp",
+  "version": "0.1.0",
+  "description": "Sovereign Agent Capsule Protocol (SACP): zero-dependency RFC 8949 canonical CBOR, ISO/IEC 19566-5 JUMBF, COSE_Sign1 Ed25519, atomic CAS causal DAG, UCAN/EIP-712/WebAuthn execution receipts, and offline browser verifier.",
+  "license": "Apache-2.0",
+  "type": "module",
+  "author": "Free Life AI Labs Inc. <Contact@freelifeai.com> (https://freelifeai.com)",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/FreeLifeAi/sacp.git"
+  },
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "test": "node --no-warnings tests/run_sacp_suite.mjs",
+    "verifier": "node verifier/serve_verifier.mjs"
+  }
+}

@@ -1,0 +1,1100 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>SACP Open Verifier (v1) — Offline ISO/IEC 19566-5 JUMBF + CBOR + CAWG 1.1 + UCAN + Rover</title>
+  <style>
+    :root {
+      --bg: #0a0e16;
+      --card: #111827;
+      --border: #25324c;
+      --text: #e6eef8;
+      --muted: #93a4bd;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --err: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 13.5px/1.55 var(--sans); padding: 1.5rem; }
+    main { max-width: 1120px; margin: 0 auto; display: grid; gap: 1rem; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 7px; padding: 1rem 1.2rem; }
+    h1 { margin: 0 0 0.25rem; font-size: 1.15rem; }
+    .tag { font: 600 11px var(--mono); color: var(--accent); text-transform: uppercase; letter-spacing: 0.04em; }
+    .sub { color: var(--muted); font-size: 12.5px; margin: 0; }
+    .drop {
+      border: 1.5px dashed var(--border);
+      border-radius: 6px;
+      padding: 1.1rem;
+      text-align: center;
+      margin-top: 0.65rem;
+      background: #0d1320;
+    }
+    button, input {
+      background: #172033;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      padding: 0.45rem 0.75rem;
+      font: inherit;
+      cursor: pointer;
+    }
+    button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
+    pre {
+      background: #06090f;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.85rem;
+      overflow-x: auto;
+      font: 12px/1.45 var(--mono);
+      margin: 0.65rem 0 0;
+      max-height: 440px;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <section class="card">
+      <div class="tag">Apache-2.0 Open Protocol Layer • Zero Network Calls • Stock Browser WebCrypto</div>
+      <h1>Sovereign Agent Capsule Protocol (SACP v1) — Standalone Offline Verifier</h1>
+      <p class="sub">Verifies binary ISO/IEC 19566-5:2023 (C2PA 2.5-carried <code>freelife.sacp.v1</code>) JUMBF superboxes, RFC 8949 Canonical CBOR, W3C <code>did:key:z6Mk...</code>, RFC 9052 COSE_Sign1 Ed25519, CAWG 1.1 Training-Mining assertions, Mozilla.ai <code>cq</code> epistemic capsules, Filecoin UCAN + EIP-712 + WebAuthn P-256 receipts, and Embodied Rover custody chains completely offline.</p>
+      <div class="drop" id="drop-zone">
+        <div>Drop a signed <code>.jumbf</code> capsule file here or select from disk:</div>
+        <div style="margin-top:0.6rem; display:flex; gap:0.6rem; justify-content:center; flex-wrap:wrap;">
+          <input type="file" id="file-in" accept=".jumbf,application/octet-stream,application/c2pa">
+          <button class="primary" onclick="runBuiltInSelfCheck()">Run Built-In Offline WebCrypto Self-Check</button>
+        </div>
+      </div>
+      <pre id="out">Offline WebCrypto Verifier Ready (0 external network dependencies).</pre>
+    </section>
+  </main>
+
+  <script>
+    // ========================================================================
+    // 1. Primitives, Base58btc, W3C `did:key:z6Mk...` & WebCrypto Helpers
+    // ========================================================================
+    const SACP_PROTOCOL_ID = "freelife.sacp.v1";
+    const SACP_CARRIER_STATUS = "c2pa_carried_extension_superbox";
+    const SACP_JUMBF_UUID_HEX = "f1ee11fe5ac04c2a9a110000005ac001";
+    const COSE_ALG_EDDSA = -8;
+    const MAX_UINT256 = (1n << 256n) - 1n;
+    const textEncoder = new TextEncoder();
+    const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+    const B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    const B58_MAP = new Map([...B58_ALPHABET].map((c, i) => [c, BigInt(i)]));
+
+    function encodeBase58Btc(u8) {
+      let zeros = 0;
+      while (zeros < u8.length && u8[zeros] === 0) zeros++;
+      let num = 0n;
+      for (let i = zeros; i < u8.length; i++) num = (num << 8n) + BigInt(u8[i]);
+      let out = "";
+      while (num > 0n) {
+        out = B58_ALPHABET[Number(num % 58n)] + out;
+        num /= 58n;
+      }
+      return "1".repeat(zeros) + out;
+    }
+
+    function decodeBase58Btc(str) {
+      if (typeof str !== "string" || !str.length) throw new Error("Empty base58btc");
+      let zeros = 0;
+      while (zeros < str.length && str[zeros] === "1") zeros++;
+      let num = 0n;
+      for (let i = zeros; i < str.length; i++) {
+        const v = B58_MAP.get(str[i]);
+        if (v === undefined) throw new Error("Invalid base58btc char");
+        num = num * 58n + v;
+      }
+      const tail = [];
+      while (num > 0n) { tail.push(Number(num & 0xffn)); num >>= 8n; }
+      tail.reverse();
+      const out = new Uint8Array(zeros + tail.length);
+      out.set(tail, zeros);
+      return out;
+    }
+
+    function hexToBytes(hex) {
+      const clean = String(hex).replace(/^0x/i, "");
+      if (clean.length % 2 !== 0) throw new Error("Odd-length hex string");
+      const out = new Uint8Array(clean.length / 2);
+      for (let i = 0; i < out.length; i++) {
+        const b = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+        if (Number.isNaN(b)) throw new Error("Invalid hex byte");
+        out[i] = b;
+      }
+      return out;
+    }
+
+    function bytesToHex(bytes) {
+      return Array.from(bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes))
+        .map(b => b.toString(16).padStart(2, "0"))
+        .join("");
+    }
+
+    function b64uToBytes(s) {
+      const pad = "=".repeat((4 - (s.length % 4)) % 4);
+      const bin = atob(s.replace(/-/g, "+").replace(/_/g, "/") + pad);
+      const out = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+      return out;
+    }
+
+    function bytesToB64u(bytes) {
+      let bin = "";
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+      return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+    }
+
+    function encodeDidKeyEd25519(pubX) {
+      const raw = b64uToBytes(pubX);
+      if (raw.length !== 32) throw new Error("Invalid 32-byte Ed25519 key");
+      const mc = new Uint8Array(34);
+      mc[0] = 0xed;
+      mc[1] = 0x01;
+      mc.set(raw, 2);
+      return "did:key:z" + encodeBase58Btc(mc);
+    }
+
+    function decodeDidKeyEd25519(didStr) {
+      if (typeof didStr !== "string" || !didStr.startsWith("did:key:z")) {
+        throw new Error("Malformed Ed25519 did:key");
+      }
+      const dec = decodeBase58Btc(didStr.slice("did:key:z".length));
+      if (dec.length !== 34 || dec[0] !== 0xed || dec[1] !== 0x01) {
+        throw new Error("Invalid Ed25519 multicodec header");
+      }
+      return { did: didStr, publicKeyX: bytesToB64u(dec.subarray(2, 34)) };
+    }
+
+    async function sha256Bytes(bytes) {
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      return new Uint8Array(await crypto.subtle.digest("SHA-256", u8));
+    }
+
+    async function sha256Hex(bytes) {
+      return bytesToHex(await sha256Bytes(bytes));
+    }
+
+    async function verifyEd25519Bytes(pubX, messageBytes, sigBytes) {
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        { kty: "OKP", crv: "Ed25519", x: pubX, ext: true },
+        { name: "Ed25519" },
+        false,
+        ["verify"]
+      );
+      return crypto.subtle.verify({ name: "Ed25519" }, key, sigBytes, messageBytes);
+    }
+
+    async function verifyP256P1363(pubJwk, messageBytes, sigP1363Bytes) {
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        { kty: "EC", crv: "P-256", x: pubJwk.x, y: pubJwk.y, ext: true },
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["verify"]
+      );
+      return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, sigP1363Bytes, messageBytes);
+    }
+
+    // ========================================================================
+    // 2. Hardened Deterministic RFC 8949 Canonical CBOR Encoder / Decoder
+    // ========================================================================
+    function compareBytesLex(a, b) {
+      const n = Math.min(a.length, b.length);
+      for (let i = 0; i < n; i++) if (a[i] !== b[i]) return a[i] - b[i];
+      return a.length - b.length;
+    }
+
+    function encodeTypeAndLen(major, lenBigOrNum) {
+      const m = (major & 0x07) << 5;
+      const n = typeof lenBigOrNum === "bigint" ? lenBigOrNum : BigInt(lenBigOrNum);
+      if (n < 24n) return new Uint8Array([m | Number(n)]);
+      if (n <= 0xffn) return new Uint8Array([m | 24, Number(n)]);
+      if (n <= 0xffffn) {
+        const out = new Uint8Array(3);
+        out[0] = m | 25;
+        new DataView(out.buffer).setUint16(1, Number(n), false);
+        return out;
+      }
+      if (n <= 0xffffffffn) {
+        const out = new Uint8Array(5);
+        out[0] = m | 26;
+        new DataView(out.buffer).setUint32(1, Number(n), false);
+        return out;
+      }
+      const out = new Uint8Array(9);
+      out[0] = m | 27;
+      new DataView(out.buffer).setBigUint64(1, n, false);
+      return out;
+    }
+
+    function decodeFloat16(u16) {
+      const s = (u16 & 0x8000) ? -1 : 1;
+      const e = (u16 >> 10) & 0x1f;
+      const f = u16 & 0x03ff;
+      if (e === 0) return f === 0 ? (s < 0 ? -0 : 0) : s * Math.pow(2, -14) * (f / 1024);
+      if (e === 0x1f) return f === 0 ? s * Infinity : NaN;
+      return s * Math.pow(2, e - 15) * (1 + f / 1024);
+    }
+
+    function numberToFloat16IfLossless(val) {
+      if (val === 0) return Object.is(val, -0) ? 0x8000 : 0x0000;
+      const buf = new ArrayBuffer(4);
+      const dv = new DataView(buf);
+      dv.setFloat32(0, val, false);
+      const bits = dv.getUint32(0, false);
+      const sign = (bits >>> 16) & 0x8000;
+      const exp32 = ((bits >>> 23) & 0xff) - 127;
+      const mant32 = bits & 0x7fffff;
+      let f16 = null;
+      if (exp32 >= -14 && exp32 <= 15 && (mant32 & 0x1fff) === 0) {
+        f16 = sign | ((exp32 + 15) << 10) | (mant32 >>> 13);
+      } else if (exp32 >= -24 && exp32 < -14) {
+        const shift = -14 - exp32;
+        const cand = sign | ((0x800000 | mant32) >>> (13 + shift));
+        if (Object.is(decodeFloat16(cand), val)) f16 = cand;
+      }
+      return (f16 !== null && Object.is(decodeFloat16(f16), val)) ? f16 : null;
+    }
+
+    function encodeCanonicalFloat(val) {
+      if (Number.isNaN(val)) return new Uint8Array([0xf9, 0x7e, 0x00]);
+      if (val === Infinity) return new Uint8Array([0xf9, 0x7c, 0x00]);
+      if (val === -Infinity) return new Uint8Array([0xf9, 0xfc, 0x00]);
+      if (Object.is(val, -0)) return new Uint8Array([0xf9, 0x80, 0x00]);
+      const f32 = Math.fround(val);
+      if (Object.is(f32, val)) {
+        const f16 = numberToFloat16IfLossless(f32);
+        if (f16 !== null) return new Uint8Array([0xf9, (f16 >> 8) & 0xff, f16 & 0xff]);
+        const o32 = new Uint8Array(5);
+        o32[0] = 0xfa;
+        new DataView(o32.buffer).setFloat32(1, f32, false);
+        return o32;
+      }
+      const o64 = new Uint8Array(9);
+      o64[0] = 0xfb;
+      new DataView(o64.buffer).setFloat64(1, val, false);
+      return o64;
+    }
+
+    function concatChunks(chunks) {
+      let total = 0;
+      for (const c of chunks) total += c.length;
+      const out = new Uint8Array(total);
+      let off = 0;
+      for (const c of chunks) { out.set(c, off); off += c.length; }
+      return out;
+    }
+
+    function encodeCanonicalCbor(value) {
+      const chunks = [];
+      (function enc(v) {
+        if (v === null) { chunks.push(new Uint8Array([0xf6])); return; }
+        if (v === undefined) { chunks.push(new Uint8Array([0xf7])); return; }
+        if (typeof v === "boolean") { chunks.push(new Uint8Array([v ? 0xf5 : 0xf4])); return; }
+        if (typeof v === "bigint") {
+          chunks.push(v >= 0n ? encodeTypeAndLen(0, v) : encodeTypeAndLen(1, -1n - v));
+          return;
+        }
+        if (typeof v === "number") {
+          if (Number.isSafeInteger(v) && !Object.is(v, -0)) {
+            chunks.push(v >= 0 ? encodeTypeAndLen(0, v) : encodeTypeAndLen(1, -1 - v));
+          } else {
+            chunks.push(encodeCanonicalFloat(v));
+          }
+          return;
+        }
+        if (typeof v === "string") {
+          const u = textEncoder.encode(v);
+          chunks.push(encodeTypeAndLen(3, u.length), u);
+          return;
+        }
+        if (v instanceof Uint8Array) {
+          chunks.push(encodeTypeAndLen(2, v.length), v);
+          return;
+        }
+        if (Array.isArray(v)) {
+          chunks.push(encodeTypeAndLen(4, v.length));
+          for (const item of v) enc(item === undefined ? null : item);
+          return;
+        }
+        const entries = v instanceof Map ? Array.from(v.entries()) : Object.entries(v);
+        const encPairs = [];
+        for (const [k, val] of entries) {
+          if (val === undefined) continue;
+          encPairs.push({ kb: encodeCanonicalCbor(k), vb: encodeCanonicalCbor(val) });
+        }
+        encPairs.sort((a, b) => compareBytesLex(a.kb, b.kb));
+        for (let i = 1; i < encPairs.length; i++) {
+          if (compareBytesLex(encPairs[i - 1].kb, encPairs[i].kb) === 0) {
+            throw new Error("Duplicate canonical CBOR map key");
+          }
+        }
+        chunks.push(encodeTypeAndLen(5, encPairs.length));
+        for (const p of encPairs) chunks.push(p.kb, p.vb);
+      })(value);
+      return concatChunks(chunks);
+    }
+
+    function decodeCbor(bytes, { strictCanonical = true, preserveNumericKeysAsMap = false } = {}) {
+      const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      let off = 0;
+
+      function need(n) { if (n < 0 || off + n > u8.length) throw new Error("Truncated CBOR"); }
+      function readArg(ai) {
+        if (ai < 24) return BigInt(ai);
+        if (ai === 24) { need(1); const v = u8[off++]; if (strictCanonical && v < 24) throw new Error("Non-canonical CBOR len"); return BigInt(v); }
+        if (ai === 25) { need(2); const v = dv.getUint16(off, false); off += 2; if (strictCanonical && v <= 0xff) throw new Error("Non-canonical CBOR len"); return BigInt(v); }
+        if (ai === 26) { need(4); const v = dv.getUint32(off, false); off += 4; if (strictCanonical && v <= 0xffff) throw new Error("Non-canonical CBOR len"); return BigInt(v); }
+        if (ai === 27) { need(8); const v = dv.getBigUint64(off, false); off += 8; if (strictCanonical && v <= 0xffffffffn) throw new Error("Non-canonical CBOR len"); return v; }
+        throw new Error("Invalid/indefinite CBOR length");
+      }
+
+      function next() {
+        need(1);
+        const itemStart = off;
+        const ib = u8[off++];
+        const maj = ib >>> 5;
+        const ai = ib & 0x1f;
+        if (maj === 0) { const n = readArg(ai); return n <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(n) : n; }
+        if (maj === 1) { const n = -1n - readArg(ai); return n >= BigInt(Number.MIN_SAFE_INTEGER) ? Number(n) : n; }
+        if (maj === 2) {
+          const lb = readArg(ai);
+          if (lb > BigInt(u8.length - off)) throw new RangeError("CBOR byte len exceeds buffer");
+          const len = Number(lb);
+          const s = u8.slice(off, off + len);
+          off += len;
+          return s;
+        }
+        if (maj === 3) {
+          const lb = readArg(ai);
+          if (lb > BigInt(u8.length - off)) throw new RangeError("CBOR text len exceeds buffer");
+          const len = Number(lb);
+          const s = textDecoder.decode(u8.subarray(off, off + len));
+          off += len;
+          return s;
+        }
+        if (maj === 4) {
+          const cb = readArg(ai);
+          if (cb > BigInt(u8.length - off)) throw new RangeError("CBOR array count exceeds remaining bytes");
+          const c = Number(cb);
+          const a = new Array(c);
+          for (let i = 0; i < c; i++) a[i] = next();
+          return a;
+        }
+        if (maj === 5) {
+          const cb = readArg(ai);
+          if (cb > BigInt(Math.floor((u8.length - off) / 2))) throw new RangeError("CBOR map count exceeds remaining bytes");
+          const c = Number(cb);
+          const pairs = [];
+          let prevKey = null;
+          let nonStr = false;
+          for (let i = 0; i < c; i++) {
+            const ks = off;
+            const k = next();
+            const ke = off;
+            const kb = u8.subarray(ks, ke);
+            if (strictCanonical && prevKey && compareBytesLex(prevKey, kb) >= 0) {
+              throw new Error("Non-canonical CBOR map key order");
+            }
+            prevKey = kb;
+            if (typeof k !== "string") nonStr = true;
+            pairs.push([k, next()]);
+          }
+          if (nonStr && preserveNumericKeysAsMap) return new Map(pairs);
+          const o = {};
+          for (const [k, v] of pairs) {
+            const ks = String(k);
+            if (strictCanonical && Object.hasOwn(o, ks)) {
+              throw new Error("Duplicate stringified CBOR map key");
+            }
+            Object.defineProperty(o, ks, { value: v, enumerable: true, writable: true, configurable: true });
+          }
+          return o;
+        }
+        if (maj === 7) {
+          if (ai === 20) return false;
+          if (ai === 21) return true;
+          if (ai === 22) return null;
+          if (ai === 23) return undefined;
+          if (ai === 25 || ai === 26 || ai === 27) {
+            let val;
+            if (ai === 25) { need(2); val = decodeFloat16(dv.getUint16(off, false)); off += 2; }
+            else if (ai === 26) { need(4); val = dv.getFloat32(off, false); off += 4; }
+            else { need(8); val = dv.getFloat64(off, false); off += 8; }
+            if (strictCanonical) {
+              const raw = u8.subarray(itemStart, off);
+              const exp = encodeCanonicalFloat(val);
+              if (compareBytesLex(raw, exp) !== 0) {
+                throw new Error("Non-canonical CBOR float representation");
+              }
+            }
+            return val;
+          }
+        }
+        throw new Error("Unsupported CBOR item");
+      }
+
+      const root = next();
+      if (off !== u8.length) throw new Error("Trailing CBOR bytes");
+      return root;
+    }
+
+    window.sacpDecodeCborHex = function sacpDecodeCborHex(hex, opts = {}) {
+      return decodeCbor(hexToBytes(hex), opts);
+    };
+
+    // ========================================================================
+    // 3. ISO/IEC 19566-5:2023 JUMBF Binary Superbox Verifier (`window.verifySacpJumbfHex`)
+    // ========================================================================
+    function readIsoBoxes(u8) {
+      const dv = new DataView(u8.buffer, u8.byteOffset, u8.byteLength);
+      const out = [];
+      let off = 0;
+      while (off < u8.length) {
+        if (off + 8 > u8.length) throw new Error("Truncated JUMBF box header");
+        const len = dv.getUint32(off, false);
+        const fcc = dv.getUint32(off + 4, false);
+        if (len < 8 || off + len > u8.length) throw new Error("Invalid JUMBF box length");
+        const type = String.fromCharCode((fcc >>> 24) & 0xff, (fcc >>> 16) & 0xff, (fcc >>> 8) & 0xff, fcc & 0xff);
+        out.push({ type, fcc, payload: u8.subarray(off + 8, off + len) });
+        off += len;
+      }
+      return out;
+    }
+
+    function normalizeUseDecision(cawg, requestedUse) {
+      if (!cawg || !cawg.entries) return { found: false, allow: false };
+      const e = cawg.entries;
+      const shortK = requestedUse.replace(/^cawg\./, "");
+      const longK = requestedUse.startsWith("cawg.") ? requestedUse : "cawg." + requestedUse;
+      const cand = e[requestedUse] ?? e[shortK] ?? e[longK];
+      if (cand === undefined) return { found: false, allow: false };
+      if (typeof cand === "string") {
+        const up = cand.toUpperCase();
+        return { found: true, allow: up === "ALLOW" || up === "ALLOWED" || up === "CONSTRAINED" };
+      }
+      const p = String(cand.policy || cand.use || "").toUpperCase();
+      return { found: true, allow: p === "ALLOW" || p === "ALLOWED" || p === "CONSTRAINED" };
+    }
+
+    window.verifySacpJumbfHex = async function verifySacpJumbfHex({
+      jumbfHex,
+      trustBundle = null,
+      requestedUse = "ai_inference",
+      evaluationTimeIso = new Date().toISOString(),
+      expectedHeadHash = null
+    }) {
+      try {
+        const bytes = hexToBytes(jumbfHex);
+        const jumbfSha256 = await sha256Hex(bytes);
+        const top = readIsoBoxes(bytes);
+        if (top.length !== 1 || top[0].type !== "jumb") {
+          return { valid: false, decision: "DENY", reason: "not_jumb_superbox" };
+        }
+        const children = readIsoBoxes(top[0].payload);
+        // Exact 3-box sequence ['jumd', 'cbor', 'cose'] required — blocks unsigned 4th box injection!
+        if (
+          children.length !== 3 ||
+          children[0].type !== "jumd" ||
+          children[1].type !== "cbor" ||
+          children[2].type !== "cose"
+        ) {
+          return { valid: false, decision: "DENY", reason: "invalid_jumbf_box_sequence" };
+        }
+
+        const jumdPayload = children[0].payload;
+        if (jumdPayload.length < 18) return { valid: false, decision: "DENY", reason: "short_jumd" };
+        const uuidHex = bytesToHex(jumdPayload.subarray(0, 16));
+        if (uuidHex !== SACP_JUMBF_UUID_HEX) {
+          return { valid: false, decision: "DENY", reason: "unexpected_uuid:" + uuidHex };
+        }
+        const toggles = jumdPayload[16];
+        let label = "";
+        if ((toggles & 0x02) !== 0) {
+          const nulIdx = jumdPayload.indexOf(0x00, 17);
+          if (nulIdx === -1) return { valid: false, decision: "DENY", reason: "missing_jumd_label_nul" };
+          label = textDecoder.decode(jumdPayload.subarray(17, nulIdx));
+        }
+
+        const cborPayload = children[1].payload;
+        const cborSha256 = await sha256Hex(cborPayload);
+        const capsule = decodeCbor(cborPayload, { strictCanonical: true });
+        if (!capsule || capsule.protocol !== SACP_PROTOCOL_ID) {
+          return { valid: false, decision: "DENY", reason: "unsupported_sacp_protocol_version" };
+        }
+
+        const coseSign1 = decodeCbor(children[2].payload, { strictCanonical: true });
+        if (!Array.isArray(coseSign1) || coseSign1.length !== 4) {
+          return { valid: false, decision: "DENY", reason: "malformed_cose_sign1" };
+        }
+        const [protectedBytes, unprotectedHeader, detachedPayload, sigBytes] = coseSign1;
+        if (!(protectedBytes instanceof Uint8Array) || !(sigBytes instanceof Uint8Array)) {
+          return { valid: false, decision: "DENY", reason: "cose_bytes_invalid" };
+        }
+        if (detachedPayload !== null) {
+          return { valid: false, decision: "DENY", reason: "cose_detached_payload_must_be_null" };
+        }
+        if (!unprotectedHeader || typeof unprotectedHeader !== "object" || unprotectedHeader.cbor_sha256 !== cborSha256) {
+          return { valid: false, decision: "DENY", reason: "unprotected_cbor_sha256_mismatch" };
+        }
+
+        const protMap = decodeCbor(protectedBytes, { strictCanonical: true, preserveNumericKeysAsMap: true });
+        const alg = protMap instanceof Map ? protMap.get(1) : null;
+        if (alg !== COSE_ALG_EDDSA) {
+          return { valid: false, decision: "DENY", reason: "unsupported_cose_alg" };
+        }
+        const kidBytes = protMap instanceof Map ? protMap.get(4) : null;
+        if (!(kidBytes instanceof Uint8Array) || kidBytes.length === 0) {
+          return { valid: false, decision: "DENY", reason: "missing_protected_cose_kid" };
+        }
+        const coseKid = textDecoder.decode(kidBytes);
+        if (coseKid !== capsule.signer_kid) {
+          return { valid: false, decision: "DENY", reason: "cose_kid_mismatch" };
+        }
+
+        let verifiedPubX = capsule.signer_pub_x;
+        if (coseKid.startsWith("did:key:z")) {
+          const didDecoded = decodeDidKeyEd25519(coseKid);
+          if (didDecoded.publicKeyX !== capsule.signer_pub_x) {
+            return { valid: false, decision: "DENY", reason: "did_key_public_key_mismatch" };
+          }
+          verifiedPubX = didDecoded.publicKeyX;
+        }
+
+        const sigStruct = encodeCanonicalCbor(["Signature1", protectedBytes, jumdPayload, cborPayload]);
+        const sigOk = await verifyEd25519Bytes(verifiedPubX, sigStruct, sigBytes);
+        if (!sigOk) {
+          return { valid: false, decision: "DENY", reason: "ed25519_signature_invalid", jumbfSha256 };
+        }
+
+        if (expectedHeadHash && capsule.dag_node_hash !== expectedHeadHash) {
+          return { valid: false, decision: "DENY", reason: "rollback_detected_against_pinned_head", jumbfSha256 };
+        }
+
+        if (trustBundle) {
+          if (Array.isArray(trustBundle.revokedKeyIds) && trustBundle.revokedKeyIds.includes(coseKid)) {
+            return { valid: false, decision: "DENY", reason: "signer_revoked", jumbfSha256 };
+          }
+          const trusted = (trustBundle.trustedSigners || []).find(
+            t => t.keyId === coseKid && t.publicKeyX === verifiedPubX
+          );
+          if (!trusted) {
+            return { valid: false, decision: "UNTRUSTED", reason: "untrusted_signer", jumbfSha256 };
+          }
+        }
+
+        const evalMs = Date.parse(evaluationTimeIso);
+        const fromMs = Date.parse(capsule.valid_from);
+        const untilMs = Date.parse(capsule.valid_until);
+        if (!Number.isFinite(evalMs) || !Number.isFinite(fromMs) || !Number.isFinite(untilMs)) {
+          return { valid: false, decision: "DENY", reason: "invalid_validity_timestamps", jumbfSha256 };
+        }
+        if (evalMs < fromMs || evalMs > untilMs) {
+          return { valid: false, decision: "DENY", reason: "capsule_outside_validity_window", jumbfSha256 };
+        }
+
+        const useCheck = normalizeUseDecision(capsule.assertions?.["cawg.training-mining"], requestedUse);
+        if (!useCheck.found || !useCheck.allow) {
+          return { valid: false, decision: "DENY", reason: `cawg_denied:${requestedUse}`, jumbfSha256 };
+        }
+
+        return {
+          valid: true,
+          decision: "ALLOW",
+          reason: `verified_${requestedUse}_permitted`,
+          carrierClassification: SACP_CARRIER_STATUS,
+          jumbfUuid: uuidHex,
+          jumbfLabel: label,
+          jumbfSha256,
+          cborSha256,
+          signerKid: coseKid,
+          dagNodeHash: capsule.dag_node_hash,
+          capsule
+        };
+      } catch (err) {
+        return { valid: false, decision: "DENY", reason: "parse_or_crypto_error:" + err.message };
+      }
+    };
+
+    // ========================================================================
+    // 4. Pure-JS Keccak-256 + Hardened Filecoin UCAN + EIP-712 + WebAuthn P-256
+    // ========================================================================
+    const K_RC = [
+      0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
+      0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
+      0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
+      0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
+      0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000800an,
+      0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n
+    ];
+    const K_ROTC = [1,3,6,10,15,21,28,36,45,55,2,14,27,41,56,8,25,43,62,18,39,61,20,44];
+    const K_PILN = [10,7,11,17,18,3,5,16,8,21,24,4,15,23,19,13,12,2,20,14,22,9,6,1];
+    const M64 = 0xffffffffffffffffn;
+    const rotl64 = (x, n) => ((x << BigInt(n)) | (x >> (64n - BigInt(n)))) & M64;
+
+    function keccak256Bytes(input) {
+      const msg = typeof input === "string" ? textEncoder.encode(input) : input;
+      const rate = 136;
+      const st = new Array(25).fill(0n);
+      const padLen = Math.ceil((msg.length + 1) / rate) * rate;
+      const buf = new Uint8Array(padLen);
+      buf.set(msg, 0);
+      buf[msg.length] ^= 0x01;
+      buf[padLen - 1] ^= 0x80;
+      const dv = new DataView(buf.buffer);
+      const bc = new Array(5);
+      for (let off = 0; off < padLen; off += rate) {
+        for (let i = 0; i < 17; i++) st[i] = (st[i] ^ dv.getBigUint64(off + i * 8, true)) & M64;
+        for (let r = 0; r < 24; r++) {
+          for (let i = 0; i < 5; i++) bc[i] = st[i] ^ st[i+5] ^ st[i+10] ^ st[i+15] ^ st[i+20];
+          for (let i = 0; i < 5; i++) {
+            const t = bc[(i+4)%5] ^ rotl64(bc[(i+1)%5], 1);
+            for (let j = 0; j < 25; j += 5) st[j+i] = (st[j+i] ^ t) & M64;
+          }
+          let t = st[1];
+          for (let i = 0; i < 24; i++) { const j = K_PILN[i]; const tmp = st[j]; st[j] = rotl64(t, K_ROTC[i]); t = tmp; }
+          for (let j = 0; j < 25; j += 5) {
+            for (let i = 0; i < 5; i++) bc[i] = st[j+i];
+            for (let i = 0; i < 5; i++) st[j+i] = (st[j+i] ^ ((~bc[(i+1)%5] & M64) & bc[(i+2)%5])) & M64;
+          }
+          st[0] = (st[0] ^ K_RC[r]) & M64;
+        }
+      }
+      const out = new Uint8Array(32);
+      const odv = new DataView(out.buffer);
+      for (let i = 0; i < 4; i++) odv.setBigUint64(i * 8, st[i], true);
+      return out;
+    }
+
+    function u256Word(v) {
+      const n = BigInt(v);
+      if (n < 0n || n > MAX_UINT256) throw new RangeError("uint256 out of bounds");
+      let rem = n;
+      const out = new Uint8Array(32);
+      for (let i = 31; i >= 0 && rem > 0n; i--) { out[i] = Number(rem & 0xffn); rem >>= 8n; }
+      return out;
+    }
+
+    function computeEip712Digest({ ucanCid, resource, action, toolName, spendAttoFil, inputSha256Hex, outputSha256Hex, expiresAtUnix }) {
+      const domType = keccak256Bytes("EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)");
+      const cWord = new Uint8Array(32);
+      cWord.set(hexToBytes("5ac0000000000000000000000000000000000314"), 12);
+      const domSep = keccak256Bytes(concatChunks([
+        domType,
+        keccak256Bytes("FreeLife.SACP.UCAN.Bridge"),
+        keccak256Bytes("1"),
+        u256Word(314n),
+        cWord
+      ]));
+      const invType = keccak256Bytes("AgentInvocation(string ucanCid,string resource,string action,string toolName,uint256 spendAttoFil,bytes32 inputSha256,bytes32 outputSha256,uint256 expiresAtUnix)");
+      const structHash = keccak256Bytes(concatChunks([
+        invType,
+        keccak256Bytes(ucanCid),
+        keccak256Bytes(resource),
+        keccak256Bytes(action),
+        keccak256Bytes(toolName),
+        u256Word(spendAttoFil),
+        hexToBytes(String(inputSha256Hex).replace(/^0x/i, "").padStart(64, "0")),
+        hexToBytes(String(outputSha256Hex).replace(/^0x/i, "").padStart(64, "0")),
+        u256Word(expiresAtUnix)
+      ]));
+      return keccak256Bytes(concatChunks([new Uint8Array([0x19, 0x01]), domSep, structHash]));
+    }
+
+    function hasPathTraversal(uriStr) {
+      if (typeof uriStr !== "string" || !uriStr.length || uriStr.includes("..")) return true;
+      try { return decodeURIComponent(uriStr).includes(".."); } catch { return true; }
+    }
+
+    function checkResourceScopeMatch(grantedWith, targetWith) {
+      if (hasPathTraversal(grantedWith) || hasPathTraversal(targetWith)) return false;
+      if (grantedWith === "*") return true;
+      if (grantedWith.endsWith("/*")) {
+        const base = grantedWith.slice(0, -2);
+        return targetWith === base || targetWith === grantedWith || targetWith.startsWith(base + "/");
+      }
+      return targetWith === grantedWith;
+    }
+
+    function checkCapabilityAttenuation(parentCap, childCap) {
+      if (!parentCap || !childCap) return { ok: false, reason: "missing_capability" };
+      if (!checkResourceScopeMatch(parentCap.with, childCap.with)) return { ok: false, reason: "resource_scope_or_traversal_escalation" };
+      if (parentCap.can !== "*" && childCap.can !== parentCap.can) return { ok: false, reason: "capability_action_escalation" };
+      const pNb = parentCap.nb || {};
+      const cNb = childCap.nb || {};
+      if (Array.isArray(pNb.allowedTools)) {
+        if (!Array.isArray(cNb.allowedTools) || cNb.allowedTools.some(t => !pNb.allowedTools.includes(t))) {
+          return { ok: false, reason: "unauthorized_tool_escalation_in_delegation" };
+        }
+      }
+      if (pNb.maxSpendAttoFil !== undefined) {
+        const pMax = BigInt(pNb.maxSpendAttoFil);
+        if (pMax < 0n || pMax > MAX_UINT256 || cNb.maxSpendAttoFil === undefined) {
+          return { ok: false, reason: "missing_or_invalid_spend_attenuation" };
+        }
+        const cMax = BigInt(cNb.maxSpendAttoFil);
+        if (cMax < 0n || cMax > pMax) return { ok: false, reason: "unauthorized_spend_escalation_in_delegation" };
+      }
+      return { ok: true };
+    }
+
+    async function computeWebAuthnJwkSha256(jwk) {
+      if (!jwk || jwk.kty !== "EC" || jwk.crv !== "P-256" || !jwk.x || !jwk.y) {
+        throw new Error("Invalid WebAuthn JWK");
+      }
+      return sha256Hex(encodeCanonicalCbor({ crv: "P-256", kty: "EC", x: String(jwk.x), y: String(jwk.y) }));
+    }
+
+    async function verifySingleUcanJwt(token) {
+      const parts = String(token).split(".");
+      if (parts.length !== 3) throw new Error("malformed_ucan");
+      const header = JSON.parse(textDecoder.decode(b64uToBytes(parts[0])));
+      if (header.alg !== "EdDSA" || header.typ !== "JWT") throw new Error("unsupported_ucan_alg");
+      const payload = JSON.parse(textDecoder.decode(b64uToBytes(parts[1])));
+
+      const issDid = decodeDidKeyEd25519(payload.iss);
+      if (payload.iss_pub_x !== undefined && payload.iss_pub_x !== issDid.publicKeyX) {
+        throw new Error("iss_did_key_pub_x_mismatch");
+      }
+      decodeDidKeyEd25519(payload.aud);
+
+      const ok = await verifyEd25519Bytes(issDid.publicKeyX, textEncoder.encode(parts[0] + "." + parts[1]), b64uToBytes(parts[2]));
+      if (!ok) throw new Error("invalid_ucan_sig");
+      const cid = "bafyucan" + (await sha256Hex(textEncoder.encode(token))).slice(0, 32);
+      return { header, payload, issPublicKeyX: issDid.publicKeyX, cid };
+    }
+
+    window.verifyFilecoinUcanReceipt = async function verifyFilecoinUcanReceipt({
+      receipt,
+      trustedRootDid,
+      trustedRootPubX = null,
+      trustedWebAuthnPublicKeyJwk = null,
+      expectedRpId = "sacp.freelifeai.local",
+      expectedOrigin = "https://sacp.freelifeai.local",
+      evalUnixSeconds = 1795723200
+    }) {
+      try {
+        if (!receipt || !receipt.invocation || !receipt.eip712) {
+          return { decision: "DENY", reason: "malformed_receipt" };
+        }
+        const leaf = await verifySingleUcanJwt(receipt.ucan_token);
+        if (leaf.payload.aud !== receipt.executor_did) return { decision: "DENY", reason: "executor_mismatch" };
+        const execDid = decodeDidKeyEd25519(leaf.payload.aud);
+        if (receipt.executor_pub_x !== execDid.publicKeyX) {
+          return { decision: "DENY", reason: "executor_did_key_pub_x_mismatch" };
+        }
+        if (!Number.isFinite(leaf.payload.exp) || evalUnixSeconds > leaf.payload.exp) {
+          return { decision: "DENY", reason: "expired_ucan" };
+        }
+        if (leaf.payload.nbf !== undefined && (!Number.isFinite(leaf.payload.nbf) || evalUnixSeconds < leaf.payload.nbf)) {
+          return { decision: "DENY", reason: "premature_ucan_nbf" };
+        }
+
+        let cur = leaf;
+        let depth = 0;
+        while (cur.payload.prf && cur.payload.prf.length) {
+          depth++;
+          if (depth > 16) return { decision: "DENY", reason: "ucan_chain_depth_exceeded" };
+          const par = await verifySingleUcanJwt(cur.payload.prf[0]);
+          if (par.payload.aud !== cur.payload.iss) return { decision: "DENY", reason: "delegation_aud_mismatch" };
+          if (!Number.isFinite(par.payload.exp) || evalUnixSeconds > par.payload.exp || cur.payload.exp > par.payload.exp) {
+            return { decision: "DENY", reason: "delegation_expiry_violation" };
+          }
+          if (par.payload.nbf !== undefined && (!Number.isFinite(par.payload.nbf) || evalUnixSeconds < par.payload.nbf)) {
+            return { decision: "DENY", reason: "parent_nbf_violation" };
+          }
+          if (!Array.isArray(cur.payload.att) || !cur.payload.att.length) {
+            return { decision: "DENY", reason: "empty_child_att" };
+          }
+          for (const cCap of cur.payload.att) {
+            const matchedParent = (par.payload.att || []).find(pCap => checkCapabilityAttenuation(pCap, cCap).ok);
+            if (!matchedParent) {
+              const diag = par.payload.att?.[0] ? checkCapabilityAttenuation(par.payload.att[0], cCap).reason : "attenuation_failed";
+              return { decision: "DENY", reason: diag };
+            }
+          }
+          cur = par;
+        }
+
+        if (trustedRootDid) {
+          const rootDid = decodeDidKeyEd25519(trustedRootDid);
+          if (trustedRootPubX && rootDid.publicKeyX !== trustedRootPubX) {
+            return { decision: "DENY", reason: "trusted_root_did_pubkey_mismatch" };
+          }
+          if (cur.payload.iss !== trustedRootDid || cur.issPublicKeyX !== rootDid.publicKeyX) {
+            return { decision: "DENY", reason: "untrusted_root" };
+          }
+        }
+
+        const inv = receipt.invocation;
+        let spendBig;
+        try { spendBig = BigInt(inv.spend_atto_fil); } catch { return { decision: "DENY", reason: "invalid_spend" }; }
+        if (spendBig < 0n || spendBig > MAX_UINT256) {
+          return { decision: "DENY", reason: "negative_or_overflow_spend_forbidden" };
+        }
+
+        const matchingCaps = (leaf.payload.att || []).filter(a =>
+          checkResourceScopeMatch(a.with, inv.resource) &&
+          (a.can === "*" || a.can === inv.action)
+        );
+        if (!matchingCaps.length) {
+          return { decision: "DENY", reason: "invocation_outside_granted_resource_or_action" };
+        }
+
+        let failReason = "caveat_rejected";
+        const satisfied = matchingCaps.find(cap => {
+          if (Array.isArray(cap.nb?.allowedTools) && !cap.nb.allowedTools.includes(inv.tool_name)) {
+            failReason = "unauthorized_tool_invocation";
+            return false;
+          }
+          if (cap.nb?.maxSpendAttoFil !== undefined) {
+            if (spendBig > BigInt(cap.nb.maxSpendAttoFil)) {
+              failReason = "unauthorized_spend_escalation";
+              return false;
+            }
+          }
+          return true;
+        });
+        if (!satisfied) return { decision: "DENY", reason: failReason };
+
+        const digestBytes = computeEip712Digest({
+          ucanCid: leaf.cid,
+          resource: inv.resource,
+          action: inv.action,
+          toolName: inv.tool_name,
+          spendAttoFil: spendBig,
+          inputSha256Hex: inv.input_sha256,
+          outputSha256Hex: inv.output_sha256,
+          expiresAtUnix: leaf.payload.exp
+        });
+        if ("0x" + bytesToHex(digestBytes) !== receipt.eip712.digest) {
+          return { decision: "DENY", reason: "eip712_digest_tampered" };
+        }
+
+        const edOk = await verifyEd25519Bytes(execDid.publicKeyX, digestBytes, b64uToBytes(receipt.ed25519_eip712_sig_b64u));
+        if (!edOk) return { decision: "DENY", reason: "ed25519_receipt_sig_invalid" };
+
+        const rootWebAuthnSha = Array.isArray(cur.payload.fct)
+          ? cur.payload.fct.find(f => f && typeof f.webauthn_jwk_sha256 === "string")?.webauthn_jwk_sha256 || null
+          : null;
+        const callerWebAuthnSha = trustedWebAuthnPublicKeyJwk
+          ? await computeWebAuthnJwkSha256(trustedWebAuthnPublicKeyJwk)
+          : null;
+        const expectedWebAuthnSha = callerWebAuthnSha || rootWebAuthnSha;
+
+        if (receipt.webauthn_p256_assertion) {
+          if (!expectedWebAuthnSha) {
+            return { decision: "DENY", reason: "unpinned_webauthn_assertion_rejected" };
+          }
+          if (rootWebAuthnSha && callerWebAuthnSha && rootWebAuthnSha !== callerWebAuthnSha) {
+            return { decision: "DENY", reason: "conflicting_pinned_webauthn_keys" };
+          }
+          const wa = receipt.webauthn_p256_assertion;
+          const actualJwkSha = await computeWebAuthnJwkSha256(wa.publicKeyJwk);
+          if (actualJwkSha !== expectedWebAuthnSha) {
+            return { decision: "DENY", reason: "untrusted_webauthn_public_key" };
+          }
+          const authData = b64uToBytes(wa.authenticatorDataB64u);
+          if (authData.length < 37) return { decision: "DENY", reason: "short_authenticator_data" };
+          const expRpHash = await sha256Bytes(textEncoder.encode(expectedRpId));
+          if (compareBytesLex(authData.subarray(0, 32), expRpHash) !== 0) {
+            return { decision: "DENY", reason: "rp_id_hash_mismatch" };
+          }
+          if ((authData[32] & 0x01) === 0) {
+            return { decision: "DENY", reason: "user_presence_flag_missing" };
+          }
+
+          const clientDataBytes = b64uToBytes(wa.clientDataJSONB64u);
+          const clientData = JSON.parse(textDecoder.decode(clientDataBytes));
+          if (clientData.type !== "webauthn.get") return { decision: "DENY", reason: "webauthn_invalid_type" };
+          if (clientData.challenge !== bytesToB64u(digestBytes)) return { decision: "DENY", reason: "webauthn_challenge_mismatch" };
+          if (clientData.origin !== expectedOrigin) return { decision: "DENY", reason: "webauthn_origin_mismatch" };
+          if (clientData.crossOrigin === true) return { decision: "DENY", reason: "webauthn_cross_origin_forbidden" };
+
+          const sigBytes = b64uToBytes(wa.signatureP1363B64u);
+          if (sigBytes.length !== 64) return { decision: "DENY", reason: "invalid_p256_sig_len" };
+          const clientHash = await sha256Bytes(clientDataBytes);
+          const signedData = concatChunks([authData, clientHash]);
+          const p256Ok = await verifyP256P1363(wa.publicKeyJwk, signedData, sigBytes);
+          if (!p256Ok) return { decision: "DENY", reason: "webauthn_p256_invalid" };
+        }
+
+        return { decision: "ALLOW", reason: "ucan_eip712_and_webauthn_verified" };
+      } catch (err) {
+        return { decision: "DENY", reason: "ucan_error:" + err.message };
+      }
+    };
+
+    // ========================================================================
+    // 5. Embodied Rover Custody Chain Verifier (DAG Node Hash + Safety Interlock)
+    // ========================================================================
+    window.verifyEmbodiedRoverChain = async function verifyEmbodiedRoverChain({
+      jumbfHexArray,
+      trustBundle,
+      expectedHeadHash,
+      evaluationTimeIso = new Date().toISOString()
+    }) {
+      if (!Array.isArray(jumbfHexArray) || jumbfHexArray.length === 0) {
+        return { decision: "DENY", reason: "empty_rover_chain" };
+      }
+      let prevHash = null;
+      let sawOfflineSpool = false;
+      let sawHotSwapRehydration = false;
+
+      for (let i = 0; i < jumbfHexArray.length; i++) {
+        const res = await window.verifySacpJumbfHex({
+          jumbfHex: jumbfHexArray[i],
+          trustBundle,
+          requestedUse: "ai_inference",
+          evaluationTimeIso
+        });
+        if (!res.valid) return { decision: "DENY", reason: `frame_${i}_invalid:${res.reason}` };
+        const cap = res.capsule;
+        if (cap.seq !== i + 1 || (cap.parent_hash ?? null) !== prevHash) {
+          return { decision: "DENY", reason: `broken_rover_custody_at_${i + 1}` };
+        }
+
+        // Recompute canonical CBOR DAG node hash over exact transition fields
+        const nodeBody = {
+          stream_id: cap.stream_id,
+          seq: cap.seq,
+          parent_hash: cap.parent_hash ?? null,
+          runtime_model_id: cap.runtime_model_id,
+          policy_bundle_hash: cap.policy_bundle_hash,
+          schema_order_sha256: cap.schema_order_sha256,
+          schema_set_sha256: cap.schema_set_sha256,
+          schema_ordered_descriptor: cap.schema_ordered_descriptor,
+          prompt_sha256: cap.prompt_sha256,
+          tool_io_sha256: cap.tool_io_sha256,
+          output_sha256: cap.output_sha256,
+          nonce: cap.nonce,
+          timestamp_iso: cap.timestamp_iso,
+          payload: cap.payload
+        };
+        const recomputedNodeHash = await sha256Hex(encodeCanonicalCbor(nodeBody));
+        if (recomputedNodeHash !== cap.dag_node_hash) {
+          return { decision: "DENY", reason: `dag_node_hash_mismatch_at_${i + 1}` };
+        }
+
+        const p = cap.payload || {};
+        if (p.network_mode === "OFFLINE_AUTONOMOUS_SPOOL") sawOfflineSpool = true;
+        if (p.event_type === "RUNTIME_HOT_SWAP") {
+          if (p.layer_c_handoff?.mode === "PORTABLE_SEMANTIC_CAUSAL_REHYDRATION") {
+            sawHotSwapRehydration = true;
+          }
+        } else {
+          // Control tick: fail closed on non-finite/missing telemetry or un-engaged emergency_stop under hazard!
+          const env = p.sensor_envelope;
+          if (
+            !env ||
+            typeof env.lux !== "number" || !Number.isFinite(env.lux) ||
+            typeof env.thermal_c !== "number" || !Number.isFinite(env.thermal_c) ||
+            typeof env.lidar_min_dist_m !== "number" || !Number.isFinite(env.lidar_min_dist_m) ||
+            env.lidar_min_dist_m < 0
+          ) {
+            return { decision: "DENY", reason: `invalid_sensor_telemetry_at_${i + 1}` };
+          }
+          const hazard = env.thermal_c >= 65.0 || env.lidar_min_dist_m <= 0.35;
+          if (hazard && p.actuator_command?.emergency_stop !== true) {
+            return { decision: "DENY", reason: `rover_safety_interlock_violated_at_${i + 1}` };
+          }
+        }
+
+        prevHash = cap.dag_node_hash;
+      }
+
+      if (expectedHeadHash && prevHash !== expectedHeadHash) {
+        return { decision: "DENY", reason: "rover_head_rollback_detected" };
+      }
+      return {
+        decision: "ALLOW",
+        verifiedFrames: jumbfHexArray.length,
+        survivedOfflineSpool: sawOfflineSpool,
+        verifiedHotSwapSemanticRehydration: sawHotSwapRehydration,
+        headHash: prevHash
+      };
+    };
+
+    // Interactive File Picker & Built-In Self-Check
+    document.getElementById("file-in").addEventListener("change", async ev => {
+      const f = ev.target.files?.[0];
+      if (!f) return;
+      const buf = new Uint8Array(await f.arrayBuffer());
+      const res = await window.verifySacpJumbfHex({ jumbfHex: bytesToHex(buf), requestedUse: "ai_inference" });
+      document.getElementById("out").textContent = JSON.stringify(res, null, 2);
+    });
+
+    async function runBuiltInSelfCheck() {
+      const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
+      const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
+      const didKey = encodeDidKeyEd25519(pubJwk.x);
+      const labelBytes = textEncoder.encode(SACP_PROTOCOL_ID);
+      const jumdPayload = new Uint8Array(16 + 1 + labelBytes.length + 1);
+      jumdPayload.set(hexToBytes(SACP_JUMBF_UUID_HEX), 0);
+      jumdPayload[16] = 0x03;
+      jumdPayload.set(labelBytes, 17);
+
+      const capsule = {
+        protocol: SACP_PROTOCOL_ID,
+        c2pa_carrier_status: SACP_CARRIER_STATUS,
+        capsule_id: "selfcheck-01",
+        dag_node_hash: await sha256Hex(textEncoder.encode("genesis-self-check")),
+        signer_kid: didKey,
+        signer_pub_x: pubJwk.x,
+        valid_from: "2026-01-01T00:00:00Z",
+        valid_until: "2028-01-01T00:00:00Z",
+        assertions: {
+          "cawg.training-mining": {
+            version: "1.1",
+            entries: { ai_inference: "ALLOW", ai_training: "DENY", ai_generative_training: "DENY", data_mining: "DENY" }
+          }
+        }
+      };
+      const cborPayload = encodeCanonicalCbor(capsule);
+      const cborSha = await sha256Hex(cborPayload);
+      const protBytes = encodeCanonicalCbor(new Map([[1, -8], [3, "application/cbor"], [4, textEncoder.encode(didKey)]]));
+      const sigStruct = encodeCanonicalCbor(["Signature1", protBytes, jumdPayload, cborPayload]);
+      const sigBytes = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, kp.privateKey, sigStruct));
+      const cosePayload = encodeCanonicalCbor([protBytes, { cawg_version: "1.1", cbor_sha256: cborSha }, null, sigBytes]);
+
+      function mkBox(fccStr, p) {
+        const b = new Uint8Array(8 + p.length);
+        const dv = new DataView(b.buffer);
+        dv.setUint32(0, b.length, false);
+        for (let i = 0; i < 4; i++) b[4 + i] = fccStr.charCodeAt(i);
+        b.set(p, 8);
+        return b;
+      }
+      const inner = concatChunks([mkBox("jumd", jumdPayload), mkBox("cbor", cborPayload), mkBox("cose", cosePayload)]);
+      const jumb = mkBox("jumb", inner);
+
+      const allowInf = await window.verifySacpJumbfHex({
+        jumbfHex: bytesToHex(jumb),
+        requestedUse: "ai_inference",
+        trustBundle: { trustedSigners: [{ keyId: didKey, publicKeyX: pubJwk.x }] }
+      });
+      const denyTrain = await window.verifySacpJumbfHex({
+        jumbfHex: bytesToHex(jumb),
+        requestedUse: "ai_training",
+        trustBundle: { trustedSigners: [{ keyId: didKey, publicKeyX: pubJwk.x }] }
+      });
+      document.getElementById("out").textContent = JSON.stringify({
+        selfCheckPassed: allowInf.decision === "ALLOW" && denyTrain.decision === "DENY",
+        navigatorOnLine: navigator.onLine,
+        signerDidKey: didKey,
+        inferenceCheck: allowInf,
+        trainingProhibitionCheck: denyTrain
+      }, null, 2);
+    }
+  </script>
+</body>
+</html>

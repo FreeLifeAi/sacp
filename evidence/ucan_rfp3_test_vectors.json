@@ -1,0 +1,203 @@
+{
+  "schema": "freelife.sacp.filecoin_propgf_rfp3.test_vectors.v1",
+  "license": "Apache-2.0",
+  "generatedAtUtc": "2026-11-26T23:38:20.348Z",
+  "trustedRootAuthority": {
+    "did": "did:key:z6MkhaTJuPG3kswhmnPWSH3s3SMd1fho4BXaDz7sVcVQMyAR",
+    "publicKeyX": "Lmrc2gwqBVgjQxcISFOPgWnHYujud-77nxWfBaYDOdI",
+    "trustedWebAuthnPublicKeyJwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "aX07mfgMtZbdbVgw9IVisCcvsBhoQYShyOXiJF3MsaA",
+      "y": "C0wPJMO7jwbd9CLQokCNLUKMxfDLGmcN1lvEzbnSn9I"
+    },
+    "trustedWebAuthnJwkSha256": "6f3bcafaefaa0d2656882f487a3a1280e7f59d7999b168ebcfc996c7cba2af85"
+  },
+  "evalUnixSeconds": 1795723200,
+  "allPassed": true,
+  "vectors": [
+    {
+      "id": "01_valid_delegated_chain_ed25519_and_webauthn_p256",
+      "expectedDecision": "ALLOW",
+      "actualDecision": "ALLOW",
+      "passed": true,
+      "verificationReason": "ucan_chain_eip712_and_signatures_verified",
+      "eip712Digest": "0x41f327304fb063cf13d93115caac77e1aa382c308bebd003375de90035b62fd4",
+      "jumbfSha256": "55fa5ede456ddd4667018f1fdb51e9da0dfdbfb3ececd9d5d6aad50083c07760",
+      "receipt": {
+        "schema": "filecoin.propgf.rfp3.ucan_execution_receipt.v1",
+        "ucan_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsInVjdiI6IjAuMTAuMCJ9.eyJpc3MiOiJkaWQ6a2V5Ono2TWtrWnBKb0ZGanhrTlNGZG51b3ZiQXl0YmpwRmtMSHVrbU51aUZYckNqYjdxbiIsImlzc19wdWJfeCI6Ild0UVYyOFhiN2c2VmxvSy1OR2tZUEZwTDNDVURWVkMwLWZyN1FPUHBJdlUiLCJhdWQiOiJkaWQ6a2V5Ono2TWtzV21WMW9nRk0zeTVVcDZxYmE2Y3AxSGRmSFJpdzg5WUtqbXN1M1IzMXNUMSIsImF0dCI6W3sid2l0aCI6InNhY3A6Ly9lbmNsYXZlL3N0b3JhZ2Uvc2hhcmQtMDEiLCJjYW4iOiJhZ2VudC9pbnZva2UiLCJuYiI6eyJhbGxvd2VkVG9vbHMiOlsiaXBmc19waW4iXSwibWF4U3BlbmRBdHRvRmlsIjoiMTAwMDAwMDAwMDAwMDAwMDAwIn19XSwiZmN0IjpbXSwibmJmIjoxNzY3MjI1NjAwLCJleHAiOjE3OTU3MjY4MDAsIm5uYyI6InVjYW4tbm5jLTAxIiwicHJmIjpbImV5SmhiR2NpT2lKRlpFUlRRU0lzSW5SNWNDSTZJa3BYVkNJc0luVmpkaUk2SWpBdU1UQXVNQ0o5LmV5SnBjM01pT2lKa2FXUTZhMlY1T25vMlRXdG9ZVlJLZFZCSE0ydHpkMmh0YmxCWFUwZ3pjek5UVFdReFptaHZORUpZWVVSNk4zTldZMVpSVFhsQlVpSXNJbWx6YzE5d2RXSmZlQ0k2SWt4dGNtTXlaM2R4UWxabmFsRjRZMGxUUms5UVoxZHVTRmwxYW5Wa0xUYzNibmhYWmtKaFdVUlBaRWtpTENKaGRXUWlPaUprYVdRNmEyVjVPbm8yVFd0clduQktiMFpHYW5oclRsTkdaRzUxYjNaaVFYbDBZbXB3Um10TVNIVnJiVTUxYVVaWWNrTnFZamR4YmlJc0ltRjBkQ0k2VzNzaWQybDBhQ0k2SW5OaFkzQTZMeTlsYm1Oc1lYWmxMM04wYjNKaFoyVXZLaUlzSW1OaGJpSTZJbUZuWlc1MEwybHVkbTlyWlNJc0ltNWlJanA3SW1Gc2JHOTNaV1JVYjI5c2N5STZXeUpwY0daelgzQnBiaUlzSW1OaGNsOTJaWEpwWm5raVhTd2liV0Y0VTNCbGJtUkJkSFJ2Um1sc0lqb2lOVEF3TURBd01EQXdNREF3TURBd01EQXdJbjE5WFN3aVptTjBJanBiZXlKM1pXSmhkWFJvYmw5cWQydGZjMmhoTWpVMklqb2lObVl6WW1OaFptRmxabUZoTUdReU5qVTJPRGd5WmpRNE4yRXpZVEV5T0RCbE4yWTFPV1EzT1RrNVlqRTJPR1ZpWTJaak9UazJZemRqWW1FeVlXWTROU0o5WFN3aWJtSm1Jam94TnpZM01qSTFOakF3TENKbGVIQWlPakUzT1RVNE1EazJNREFzSW01dVl5STZJblZqWVc0dGJtNWpMVEF4SWl3aWNISm1JanBiWFgwLmh0R2dzNWtERG1vSHJidk9QREliTTlROENNSmJXenR4TzJwZjRkQk9lVF92bDRjbERVWlpxcUNESkpsR1FYM21LeXJ0eGRDR04yTElVN0o5S0tvdENBIl19.WW6Ole6wNMOQKQwXU_3wAO_Hp0w_pK9nN8RvLa0ZdaqvS2NdBT250df7Ojfr7FvSq7LlcsG4wBDTTWeTAp-gAQ",
+        "ucan_cid": "bafyucan69d16e2200cb7a06dbaf362a27ac62d2",
+        "invocation": {
+          "resource": "sacp://enclave/storage/shard-01",
+          "action": "agent/invoke",
+          "tool_name": "ipfs_pin",
+          "spend_atto_fil": "50000000000000000",
+          "input_sha256": "1719689e27e99809d257ba6e1090bb671016fb5acb81afb0927604b79f3ad8e0",
+          "output_sha256": "1637bf1485c28ef2f614c20d1ea4634bc8738a30e37ebed1cc2bef12b0d4dc10"
+        },
+        "eip712": {
+          "domain_separator": "0x557b5f3224bf9f5c9f7a967e57e23a4f689f3092d76bec720d47f396a9f21473",
+          "struct_hash": "0xb4b238f155dff73abbf39ca6342c2b93650f790d006bf377524a560e317df599",
+          "digest": "0x41f327304fb063cf13d93115caac77e1aa382c308bebd003375de90035b62fd4"
+        },
+        "executor_did": "did:key:z6MksWmV1ogFM3y5Up6qba6cp1HdfHRiw89YKjmsu3R31sT1",
+        "executor_pub_x": "wg31YFhhsJhXh9KQiXBcj3fzcCWQ2xJFfO9WR7vNuIw",
+        "ed25519_eip712_sig_b64u": "u4JU8gF_lnR6zMOApxUuFV6LzqOH9R32RPUqtqMrx78B5Wl7EfuaaAiPKxumRSjhP71q3Z_HbpbChMv7LwmRCA",
+        "webauthn_p256_assertion": {
+          "credentialId": "cred-yubikey-bio-01",
+          "rpId": "sacp.freelifeai.local",
+          "origin": "https://sacp.freelifeai.local",
+          "publicKeyJwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "aX07mfgMtZbdbVgw9IVisCcvsBhoQYShyOXiJF3MsaA",
+            "y": "C0wPJMO7jwbd9CLQokCNLUKMxfDLGmcN1lvEzbnSn9I"
+          },
+          "publicKeyJwkSha256": "6f3bcafaefaa0d2656882f487a3a1280e7f59d7999b168ebcfc996c7cba2af85",
+          "authenticatorDataB64u": "ZHh6PYvGpKOoYVlEGDDGbvV36CYBPmdk8OA1Q0Aec6IFAAAAAQ",
+          "clientDataJSONB64u": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUWZNbk1FLXdZODhUMlRFVnlxeDM0YW80TERDTDY5QUROMTNwQURXMkw5USIsIm9yaWdpbiI6Imh0dHBzOi8vc2FjcC5mcmVlbGlmZWFpLmxvY2FsIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+          "signatureP1363B64u": "QjaBlILJjJKhqdRJWDicH-Q6Ca8EFhrNdzktGAxh1ytWzQjY5qLVSzB9AWooWiqEJ3g7JK24c3Wrw766NjYxRw"
+        }
+      }
+    },
+    {
+      "id": "02_expired_capability_rejected",
+      "expectedDecision": "DENY",
+      "actualDecision": "DENY",
+      "passed": true,
+      "verificationReason": "expired_ucan_capability",
+      "eip712Digest": "0x0dd693b2225d701731f7c7ac4c5be7706c0c64e23166a44454ae405b50334dc1",
+      "jumbfSha256": null,
+      "receipt": {
+        "schema": "filecoin.propgf.rfp3.ucan_execution_receipt.v1",
+        "ucan_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsInVjdiI6IjAuMTAuMCJ9.eyJpc3MiOiJkaWQ6a2V5Ono2TWtrWnBKb0ZGanhrTlNGZG51b3ZiQXl0YmpwRmtMSHVrbU51aUZYckNqYjdxbiIsImlzc19wdWJfeCI6Ild0UVYyOFhiN2c2VmxvSy1OR2tZUEZwTDNDVURWVkMwLWZyN1FPUHBJdlUiLCJhdWQiOiJkaWQ6a2V5Ono2TWtzV21WMW9nRk0zeTVVcDZxYmE2Y3AxSGRmSFJpdzg5WUtqbXN1M1IzMXNUMSIsImF0dCI6W3sid2l0aCI6InNhY3A6Ly9lbmNsYXZlL3N0b3JhZ2Uvc2hhcmQtMDEiLCJjYW4iOiJhZ2VudC9pbnZva2UiLCJuYiI6eyJhbGxvd2VkVG9vbHMiOlsiaXBmc19waW4iXSwibWF4U3BlbmRBdHRvRmlsIjoiMTAwMDAwMDAwMDAwMDAwMDAwIn19XSwiZmN0IjpbXSwibmJmIjoxNzY3MjI1NjAwLCJleHAiOjE3OTU3MjMxNDAsIm5uYyI6InVjYW4tbm5jLTAxIiwicHJmIjpbImV5SmhiR2NpT2lKRlpFUlRRU0lzSW5SNWNDSTZJa3BYVkNJc0luVmpkaUk2SWpBdU1UQXVNQ0o5LmV5SnBjM01pT2lKa2FXUTZhMlY1T25vMlRXdG9ZVlJLZFZCSE0ydHpkMmh0YmxCWFUwZ3pjek5UVFdReFptaHZORUpZWVVSNk4zTldZMVpSVFhsQlVpSXNJbWx6YzE5d2RXSmZlQ0k2SWt4dGNtTXlaM2R4UWxabmFsRjRZMGxUUms5UVoxZHVTRmwxYW5Wa0xUYzNibmhYWmtKaFdVUlBaRWtpTENKaGRXUWlPaUprYVdRNmEyVjVPbm8yVFd0clduQktiMFpHYW5oclRsTkdaRzUxYjNaaVFYbDBZbXB3Um10TVNIVnJiVTUxYVVaWWNrTnFZamR4YmlJc0ltRjBkQ0k2VzNzaWQybDBhQ0k2SW5OaFkzQTZMeTlsYm1Oc1lYWmxMM04wYjNKaFoyVXZLaUlzSW1OaGJpSTZJbUZuWlc1MEwybHVkbTlyWlNJc0ltNWlJanA3SW1Gc2JHOTNaV1JVYjI5c2N5STZXeUpwY0daelgzQnBiaUlzSW1OaGNsOTJaWEpwWm5raVhTd2liV0Y0VTNCbGJtUkJkSFJ2Um1sc0lqb2lOVEF3TURBd01EQXdNREF3TURBd01EQXdJbjE5WFN3aVptTjBJanBiZXlKM1pXSmhkWFJvYmw5cWQydGZjMmhoTWpVMklqb2lObVl6WW1OaFptRmxabUZoTUdReU5qVTJPRGd5WmpRNE4yRXpZVEV5T0RCbE4yWTFPV1EzT1RrNVlqRTJPR1ZpWTJaak9UazJZemRqWW1FeVlXWTROU0o5WFN3aWJtSm1Jam94TnpZM01qSTFOakF3TENKbGVIQWlPakUzT1RVNE1EazJNREFzSW01dVl5STZJblZqWVc0dGJtNWpMVEF4SWl3aWNISm1JanBiWFgwLmh0R2dzNWtERG1vSHJidk9QREliTTlROENNSmJXenR4TzJwZjRkQk9lVF92bDRjbERVWlpxcUNESkpsR1FYM21LeXJ0eGRDR04yTElVN0o5S0tvdENBIl19.MOrfZzG7PrQ0-aM2rl34f0jSeDUc8Vlfywtov4pUYgU_SKxaRPhr0qr3GP7IltTAcfzFFTv8ljJdoUDSLq5IAg",
+        "ucan_cid": "bafyucan9a44224324b9db9e4e3ce496d53493a6",
+        "invocation": {
+          "resource": "sacp://enclave/storage/shard-01",
+          "action": "agent/invoke",
+          "tool_name": "ipfs_pin",
+          "spend_atto_fil": "10000000000000000",
+          "input_sha256": "5b96bfe194aeefd7c81d43303247ab645b31535d6f3078918a44dbf4f80d3bd2",
+          "output_sha256": "575912135038bc68558bbdc477555fa4335d5aec11cfcca38778f4afd5752911"
+        },
+        "eip712": {
+          "domain_separator": "0x557b5f3224bf9f5c9f7a967e57e23a4f689f3092d76bec720d47f396a9f21473",
+          "struct_hash": "0x055db6eb97da6552ca36660056d2e6f74a889933f15685cda5fd06d129de75a2",
+          "digest": "0x0dd693b2225d701731f7c7ac4c5be7706c0c64e23166a44454ae405b50334dc1"
+        },
+        "executor_did": "did:key:z6MksWmV1ogFM3y5Up6qba6cp1HdfHRiw89YKjmsu3R31sT1",
+        "executor_pub_x": "wg31YFhhsJhXh9KQiXBcj3fzcCWQ2xJFfO9WR7vNuIw",
+        "ed25519_eip712_sig_b64u": "6X5SAYzyV-gfx3HsD2UG56jCqnrvLZIicwurjlKuS3jDrXl4aAvSdA4c4T-pgJXjm_07VVHyUsbp7G3BvmgNBg",
+        "webauthn_p256_assertion": null
+      }
+    },
+    {
+      "id": "03_unauthorized_tool_escalation_rejected",
+      "expectedDecision": "DENY",
+      "actualDecision": "DENY",
+      "passed": true,
+      "verificationReason": "unauthorized_tool_invocation",
+      "eip712Digest": "0x86014dfc322881d78727f36da49cf8174cd99fa99ce6a07d1c5da4295986949d",
+      "jumbfSha256": null,
+      "receipt": {
+        "schema": "filecoin.propgf.rfp3.ucan_execution_receipt.v1",
+        "ucan_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsInVjdiI6IjAuMTAuMCJ9.eyJpc3MiOiJkaWQ6a2V5Ono2TWtrWnBKb0ZGanhrTlNGZG51b3ZiQXl0YmpwRmtMSHVrbU51aUZYckNqYjdxbiIsImlzc19wdWJfeCI6Ild0UVYyOFhiN2c2VmxvSy1OR2tZUEZwTDNDVURWVkMwLWZyN1FPUHBJdlUiLCJhdWQiOiJkaWQ6a2V5Ono2TWtzV21WMW9nRk0zeTVVcDZxYmE2Y3AxSGRmSFJpdzg5WUtqbXN1M1IzMXNUMSIsImF0dCI6W3sid2l0aCI6InNhY3A6Ly9lbmNsYXZlL3N0b3JhZ2Uvc2hhcmQtMDEiLCJjYW4iOiJhZ2VudC9pbnZva2UiLCJuYiI6eyJhbGxvd2VkVG9vbHMiOlsiaXBmc19waW4iXSwibWF4U3BlbmRBdHRvRmlsIjoiMTAwMDAwMDAwMDAwMDAwMDAwIn19XSwiZmN0IjpbXSwibmJmIjoxNzY3MjI1NjAwLCJleHAiOjE3OTU3MjY4MDAsIm5uYyI6InVjYW4tbm5jLTAxIiwicHJmIjpbImV5SmhiR2NpT2lKRlpFUlRRU0lzSW5SNWNDSTZJa3BYVkNJc0luVmpkaUk2SWpBdU1UQXVNQ0o5LmV5SnBjM01pT2lKa2FXUTZhMlY1T25vMlRXdG9ZVlJLZFZCSE0ydHpkMmh0YmxCWFUwZ3pjek5UVFdReFptaHZORUpZWVVSNk4zTldZMVpSVFhsQlVpSXNJbWx6YzE5d2RXSmZlQ0k2SWt4dGNtTXlaM2R4UWxabmFsRjRZMGxUUms5UVoxZHVTRmwxYW5Wa0xUYzNibmhYWmtKaFdVUlBaRWtpTENKaGRXUWlPaUprYVdRNmEyVjVPbm8yVFd0clduQktiMFpHYW5oclRsTkdaRzUxYjNaaVFYbDBZbXB3Um10TVNIVnJiVTUxYVVaWWNrTnFZamR4YmlJc0ltRjBkQ0k2VzNzaWQybDBhQ0k2SW5OaFkzQTZMeTlsYm1Oc1lYWmxMM04wYjNKaFoyVXZLaUlzSW1OaGJpSTZJbUZuWlc1MEwybHVkbTlyWlNJc0ltNWlJanA3SW1Gc2JHOTNaV1JVYjI5c2N5STZXeUpwY0daelgzQnBiaUlzSW1OaGNsOTJaWEpwWm5raVhTd2liV0Y0VTNCbGJtUkJkSFJ2Um1sc0lqb2lOVEF3TURBd01EQXdNREF3TURBd01EQXdJbjE5WFN3aVptTjBJanBiZXlKM1pXSmhkWFJvYmw5cWQydGZjMmhoTWpVMklqb2lObVl6WW1OaFptRmxabUZoTUdReU5qVTJPRGd5WmpRNE4yRXpZVEV5T0RCbE4yWTFPV1EzT1RrNVlqRTJPR1ZpWTJaak9UazJZemRqWW1FeVlXWTROU0o5WFN3aWJtSm1Jam94TnpZM01qSTFOakF3TENKbGVIQWlPakUzT1RVNE1EazJNREFzSW01dVl5STZJblZqWVc0dGJtNWpMVEF4SWl3aWNISm1JanBiWFgwLmh0R2dzNWtERG1vSHJidk9QREliTTlROENNSmJXenR4TzJwZjRkQk9lVF92bDRjbERVWlpxcUNESkpsR1FYM21LeXJ0eGRDR04yTElVN0o5S0tvdENBIl19.WW6Ole6wNMOQKQwXU_3wAO_Hp0w_pK9nN8RvLa0ZdaqvS2NdBT250df7Ojfr7FvSq7LlcsG4wBDTTWeTAp-gAQ",
+        "ucan_cid": "bafyucan69d16e2200cb7a06dbaf362a27ac62d2",
+        "invocation": {
+          "resource": "sacp://enclave/storage/shard-01",
+          "action": "agent/invoke",
+          "tool_name": "shell_exec",
+          "spend_atto_fil": "10000000000000000",
+          "input_sha256": "ef4012a28ca7fd81f9144246076b143de0b44bf64aa913c7d8c797078b6b48e3",
+          "output_sha256": "c19a797fa1fd590cd2e5b42d1cf5f246e29b91684e2f87404b81dc345c7a56a0"
+        },
+        "eip712": {
+          "domain_separator": "0x557b5f3224bf9f5c9f7a967e57e23a4f689f3092d76bec720d47f396a9f21473",
+          "struct_hash": "0xb05652d3fa913cd486058f90168d5f52753364a5bb7106a92ffe58aafcb00ff5",
+          "digest": "0x86014dfc322881d78727f36da49cf8174cd99fa99ce6a07d1c5da4295986949d"
+        },
+        "executor_did": "did:key:z6MksWmV1ogFM3y5Up6qba6cp1HdfHRiw89YKjmsu3R31sT1",
+        "executor_pub_x": "wg31YFhhsJhXh9KQiXBcj3fzcCWQ2xJFfO9WR7vNuIw",
+        "ed25519_eip712_sig_b64u": "ewOwFvsRqJZrGvHkSgEWAFrNYNsE5QmqfVa_EdMuEhJl57ZEnT3kpxipW6eAtV_7OENiKCVDR816BVnAcZqaDA",
+        "webauthn_p256_assertion": null
+      }
+    },
+    {
+      "id": "04_unauthorized_spend_escalation_rejected",
+      "expectedDecision": "DENY",
+      "actualDecision": "DENY",
+      "passed": true,
+      "verificationReason": "unauthorized_spend_escalation",
+      "eip712Digest": "0x1385397fb113177b02d8a694bc49a17dd113d35c284791fa91ff7ca5652261ea",
+      "jumbfSha256": null,
+      "receipt": {
+        "schema": "filecoin.propgf.rfp3.ucan_execution_receipt.v1",
+        "ucan_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsInVjdiI6IjAuMTAuMCJ9.eyJpc3MiOiJkaWQ6a2V5Ono2TWtrWnBKb0ZGanhrTlNGZG51b3ZiQXl0YmpwRmtMSHVrbU51aUZYckNqYjdxbiIsImlzc19wdWJfeCI6Ild0UVYyOFhiN2c2VmxvSy1OR2tZUEZwTDNDVURWVkMwLWZyN1FPUHBJdlUiLCJhdWQiOiJkaWQ6a2V5Ono2TWtzV21WMW9nRk0zeTVVcDZxYmE2Y3AxSGRmSFJpdzg5WUtqbXN1M1IzMXNUMSIsImF0dCI6W3sid2l0aCI6InNhY3A6Ly9lbmNsYXZlL3N0b3JhZ2Uvc2hhcmQtMDEiLCJjYW4iOiJhZ2VudC9pbnZva2UiLCJuYiI6eyJhbGxvd2VkVG9vbHMiOlsiaXBmc19waW4iXSwibWF4U3BlbmRBdHRvRmlsIjoiMTAwMDAwMDAwMDAwMDAwMDAwIn19XSwiZmN0IjpbXSwibmJmIjoxNzY3MjI1NjAwLCJleHAiOjE3OTU3MjY4MDAsIm5uYyI6InVjYW4tbm5jLTAxIiwicHJmIjpbImV5SmhiR2NpT2lKRlpFUlRRU0lzSW5SNWNDSTZJa3BYVkNJc0luVmpkaUk2SWpBdU1UQXVNQ0o5LmV5SnBjM01pT2lKa2FXUTZhMlY1T25vMlRXdG9ZVlJLZFZCSE0ydHpkMmh0YmxCWFUwZ3pjek5UVFdReFptaHZORUpZWVVSNk4zTldZMVpSVFhsQlVpSXNJbWx6YzE5d2RXSmZlQ0k2SWt4dGNtTXlaM2R4UWxabmFsRjRZMGxUUms5UVoxZHVTRmwxYW5Wa0xUYzNibmhYWmtKaFdVUlBaRWtpTENKaGRXUWlPaUprYVdRNmEyVjVPbm8yVFd0clduQktiMFpHYW5oclRsTkdaRzUxYjNaaVFYbDBZbXB3Um10TVNIVnJiVTUxYVVaWWNrTnFZamR4YmlJc0ltRjBkQ0k2VzNzaWQybDBhQ0k2SW5OaFkzQTZMeTlsYm1Oc1lYWmxMM04wYjNKaFoyVXZLaUlzSW1OaGJpSTZJbUZuWlc1MEwybHVkbTlyWlNJc0ltNWlJanA3SW1Gc2JHOTNaV1JVYjI5c2N5STZXeUpwY0daelgzQnBiaUlzSW1OaGNsOTJaWEpwWm5raVhTd2liV0Y0VTNCbGJtUkJkSFJ2Um1sc0lqb2lOVEF3TURBd01EQXdNREF3TURBd01EQXdJbjE5WFN3aVptTjBJanBiZXlKM1pXSmhkWFJvYmw5cWQydGZjMmhoTWpVMklqb2lObVl6WW1OaFptRmxabUZoTUdReU5qVTJPRGd5WmpRNE4yRXpZVEV5T0RCbE4yWTFPV1EzT1RrNVlqRTJPR1ZpWTJaak9UazJZemRqWW1FeVlXWTROU0o5WFN3aWJtSm1Jam94TnpZM01qSTFOakF3TENKbGVIQWlPakUzT1RVNE1EazJNREFzSW01dVl5STZJblZqWVc0dGJtNWpMVEF4SWl3aWNISm1JanBiWFgwLmh0R2dzNWtERG1vSHJidk9QREliTTlROENNSmJXenR4TzJwZjRkQk9lVF92bDRjbERVWlpxcUNESkpsR1FYM21LeXJ0eGRDR04yTElVN0o5S0tvdENBIl19.WW6Ole6wNMOQKQwXU_3wAO_Hp0w_pK9nN8RvLa0ZdaqvS2NdBT250df7Ojfr7FvSq7LlcsG4wBDTTWeTAp-gAQ",
+        "ucan_cid": "bafyucan69d16e2200cb7a06dbaf362a27ac62d2",
+        "invocation": {
+          "resource": "sacp://enclave/storage/shard-01",
+          "action": "agent/invoke",
+          "tool_name": "ipfs_pin",
+          "spend_atto_fil": "250000000000000000",
+          "input_sha256": "def92a271c51f5258dfe69e2151ad551e8d225a34ffec89f738820fd3e04ba59",
+          "output_sha256": "c19a797fa1fd590cd2e5b42d1cf5f246e29b91684e2f87404b81dc345c7a56a0"
+        },
+        "eip712": {
+          "domain_separator": "0x557b5f3224bf9f5c9f7a967e57e23a4f689f3092d76bec720d47f396a9f21473",
+          "struct_hash": "0x345b16abfdea9c05bcc9f230102bc02a0fecc69803bb7dfcd67a4ff909088723",
+          "digest": "0x1385397fb113177b02d8a694bc49a17dd113d35c284791fa91ff7ca5652261ea"
+        },
+        "executor_did": "did:key:z6MksWmV1ogFM3y5Up6qba6cp1HdfHRiw89YKjmsu3R31sT1",
+        "executor_pub_x": "wg31YFhhsJhXh9KQiXBcj3fzcCWQ2xJFfO9WR7vNuIw",
+        "ed25519_eip712_sig_b64u": "VbGN8neKa0x2EVWjtCTC7ToEife2Dyjtjy85JvMres7MzAyeM62SMzMJsK2i81Qz1PWbsSPs0JjKfrUk9oBKAw",
+        "webauthn_p256_assertion": null
+      }
+    },
+    {
+      "id": "05_tampered_execution_receipt_rejected",
+      "expectedDecision": "DENY",
+      "actualDecision": "DENY",
+      "passed": true,
+      "verificationReason": "tampered_receipt_eip712_digest_mismatch",
+      "eip712Digest": "0x41f327304fb063cf13d93115caac77e1aa382c308bebd003375de90035b62fd4",
+      "jumbfSha256": null,
+      "receipt": {
+        "schema": "filecoin.propgf.rfp3.ucan_execution_receipt.v1",
+        "ucan_token": "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCIsInVjdiI6IjAuMTAuMCJ9.eyJpc3MiOiJkaWQ6a2V5Ono2TWtrWnBKb0ZGanhrTlNGZG51b3ZiQXl0YmpwRmtMSHVrbU51aUZYckNqYjdxbiIsImlzc19wdWJfeCI6Ild0UVYyOFhiN2c2VmxvSy1OR2tZUEZwTDNDVURWVkMwLWZyN1FPUHBJdlUiLCJhdWQiOiJkaWQ6a2V5Ono2TWtzV21WMW9nRk0zeTVVcDZxYmE2Y3AxSGRmSFJpdzg5WUtqbXN1M1IzMXNUMSIsImF0dCI6W3sid2l0aCI6InNhY3A6Ly9lbmNsYXZlL3N0b3JhZ2Uvc2hhcmQtMDEiLCJjYW4iOiJhZ2VudC9pbnZva2UiLCJuYiI6eyJhbGxvd2VkVG9vbHMiOlsiaXBmc19waW4iXSwibWF4U3BlbmRBdHRvRmlsIjoiMTAwMDAwMDAwMDAwMDAwMDAwIn19XSwiZmN0IjpbXSwibmJmIjoxNzY3MjI1NjAwLCJleHAiOjE3OTU3MjY4MDAsIm5uYyI6InVjYW4tbm5jLTAxIiwicHJmIjpbImV5SmhiR2NpT2lKRlpFUlRRU0lzSW5SNWNDSTZJa3BYVkNJc0luVmpkaUk2SWpBdU1UQXVNQ0o5LmV5SnBjM01pT2lKa2FXUTZhMlY1T25vMlRXdG9ZVlJLZFZCSE0ydHpkMmh0YmxCWFUwZ3pjek5UVFdReFptaHZORUpZWVVSNk4zTldZMVpSVFhsQlVpSXNJbWx6YzE5d2RXSmZlQ0k2SWt4dGNtTXlaM2R4UWxabmFsRjRZMGxUUms5UVoxZHVTRmwxYW5Wa0xUYzNibmhYWmtKaFdVUlBaRWtpTENKaGRXUWlPaUprYVdRNmEyVjVPbm8yVFd0clduQktiMFpHYW5oclRsTkdaRzUxYjNaaVFYbDBZbXB3Um10TVNIVnJiVTUxYVVaWWNrTnFZamR4YmlJc0ltRjBkQ0k2VzNzaWQybDBhQ0k2SW5OaFkzQTZMeTlsYm1Oc1lYWmxMM04wYjNKaFoyVXZLaUlzSW1OaGJpSTZJbUZuWlc1MEwybHVkbTlyWlNJc0ltNWlJanA3SW1Gc2JHOTNaV1JVYjI5c2N5STZXeUpwY0daelgzQnBiaUlzSW1OaGNsOTJaWEpwWm5raVhTd2liV0Y0VTNCbGJtUkJkSFJ2Um1sc0lqb2lOVEF3TURBd01EQXdNREF3TURBd01EQXdJbjE5WFN3aVptTjBJanBiZXlKM1pXSmhkWFJvYmw5cWQydGZjMmhoTWpVMklqb2lObVl6WW1OaFptRmxabUZoTUdReU5qVTJPRGd5WmpRNE4yRXpZVEV5T0RCbE4yWTFPV1EzT1RrNVlqRTJPR1ZpWTJaak9UazJZemRqWW1FeVlXWTROU0o5WFN3aWJtSm1Jam94TnpZM01qSTFOakF3TENKbGVIQWlPakUzT1RVNE1EazJNREFzSW01dVl5STZJblZqWVc0dGJtNWpMVEF4SWl3aWNISm1JanBiWFgwLmh0R2dzNWtERG1vSHJidk9QREliTTlROENNSmJXenR4TzJwZjRkQk9lVF92bDRjbERVWlpxcUNESkpsR1FYM21LeXJ0eGRDR04yTElVN0o5S0tvdENBIl19.WW6Ole6wNMOQKQwXU_3wAO_Hp0w_pK9nN8RvLa0ZdaqvS2NdBT250df7Ojfr7FvSq7LlcsG4wBDTTWeTAp-gAQ",
+        "ucan_cid": "bafyucan69d16e2200cb7a06dbaf362a27ac62d2",
+        "invocation": {
+          "resource": "sacp://enclave/storage/shard-01",
+          "action": "agent/invoke",
+          "tool_name": "ipfs_pin",
+          "spend_atto_fil": "50000000000000000",
+          "input_sha256": "1719689e27e99809d257ba6e1090bb671016fb5acb81afb0927604b79f3ad8e0",
+          "output_sha256": "a0c5667c31f6247f5396f9876e57974522522f91597e6c9562f72d729d36d721"
+        },
+        "eip712": {
+          "domain_separator": "0x557b5f3224bf9f5c9f7a967e57e23a4f689f3092d76bec720d47f396a9f21473",
+          "struct_hash": "0xb4b238f155dff73abbf39ca6342c2b93650f790d006bf377524a560e317df599",
+          "digest": "0x41f327304fb063cf13d93115caac77e1aa382c308bebd003375de90035b62fd4"
+        },
+        "executor_did": "did:key:z6MksWmV1ogFM3y5Up6qba6cp1HdfHRiw89YKjmsu3R31sT1",
+        "executor_pub_x": "wg31YFhhsJhXh9KQiXBcj3fzcCWQ2xJFfO9WR7vNuIw",
+        "ed25519_eip712_sig_b64u": "u4JU8gF_lnR6zMOApxUuFV6LzqOH9R32RPUqtqMrx78B5Wl7EfuaaAiPKxumRSjhP71q3Z_HbpbChMv7LwmRCA",
+        "webauthn_p256_assertion": {
+          "credentialId": "cred-yubikey-bio-01",
+          "rpId": "sacp.freelifeai.local",
+          "origin": "https://sacp.freelifeai.local",
+          "publicKeyJwk": {
+            "kty": "EC",
+            "crv": "P-256",
+            "x": "aX07mfgMtZbdbVgw9IVisCcvsBhoQYShyOXiJF3MsaA",
+            "y": "C0wPJMO7jwbd9CLQokCNLUKMxfDLGmcN1lvEzbnSn9I"
+          },
+          "publicKeyJwkSha256": "6f3bcafaefaa0d2656882f487a3a1280e7f59d7999b168ebcfc996c7cba2af85",
+          "authenticatorDataB64u": "ZHh6PYvGpKOoYVlEGDDGbvV36CYBPmdk8OA1Q0Aec6IFAAAAAQ",
+          "clientDataJSONB64u": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUWZNbk1FLXdZODhUMlRFVnlxeDM0YW80TERDTDY5QUROMTNwQURXMkw5USIsIm9yaWdpbiI6Imh0dHBzOi8vc2FjcC5mcmVlbGlmZWFpLmxvY2FsIiwiY3Jvc3NPcmlnaW4iOmZhbHNlfQ",
+          "signatureP1363B64u": "QjaBlILJjJKhqdRJWDicH-Q6Ca8EFhrNdzktGAxh1ytWzQjY5qLVSzB9AWooWiqEJ3g7JK24c3Wrw766NjYxRw"
+        }
+      }
+    }
+  ]
+}
