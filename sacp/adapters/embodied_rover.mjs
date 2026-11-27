@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Embodied Sensor -> Policy/Model -> Actuator Custody Chain Adapter over SACP
-// Survives total network-drop (offline spooling), fails closed on NaN/missing sensor telemetry,
-// and performs mid-mission local runtime hot-swap with Layer C shard compatibility guard.
+// Simulated Embodied Telemetry and Safety-Policy Gate Prototype over SACP (`P2-R2`)
+// Validates structured JSON sensor frames against deterministic safety interlock thresholds,
+// buffers offline JUMBF receipts in memory/SQLite during simulated link loss, and logs Layer C
+// manifest-compatibility decisions on simulated runtime swaps. Not a physical hardware actuator driver.
 
 import { cborSha256Hex } from "../cbor.mjs";
 import { evaluateShardHandoff } from "../cas_dag.mjs";
@@ -34,7 +35,7 @@ export class EmbodiedRoverCustodyChain {
     this.offlineSpool = [];
     this.hotSwapReceipts = [];
     this.causalPoseSummary = {
-      goal: "Autonomous EV-bay alignment within safety corridor",
+      goal: "Simulated autonomous EV-bay alignment within safety corridor",
       facts: [],
       constraints: ["max_speed_mps<=0.8", "stop_if_thermal_c>=65.0", "stop_if_obstacle_m<=0.35"]
     };
@@ -46,7 +47,7 @@ export class EmbodiedRoverCustodyChain {
   }
 
   /**
-   * Records a physical sensor -> model -> actuator custody frame.
+   * Evaluates a simulated sensor -> policy -> actuator telemetry tick and seals a JUMBF receipt.
    * Fails closed: any missing/NaN/infinite sensor value OR thermal/lidar hazard requires `emergency_stop === true`.
    */
   recordControlTick({
@@ -93,6 +94,7 @@ export class EmbodiedRoverCustodyChain {
       outputText: `actuator:${actuatorHash}`,
       extraPayload: {
         adapter: "freelife.sacp.embodied_rover.v1",
+        simulation_scope: "deterministic_simulated_telemetry_policy_gate",
         event_type: "CONTROL_TICK",
         rover_id: this.roverId,
         network_mode: this.networkOnline ? "ONLINE_SYNCED" : "OFFLINE_AUTONOMOUS_SPOOL",
@@ -127,6 +129,9 @@ export class EmbodiedRoverCustodyChain {
     return tx;
   }
 
+  /**
+   * Evaluates a simulated runtime manifest swap via `evaluateShardHandoff()` and records a signed receipt.
+   */
   hotSwapRuntime(nextRuntimeManifest) {
     const head = this.dag.getStreamHead(this.streamId).headHash;
     const handoff = evaluateShardHandoff(this.activeRuntimeManifest, nextRuntimeManifest, {
@@ -148,6 +153,7 @@ export class EmbodiedRoverCustodyChain {
       outputText: handoff.mode,
       extraPayload: {
         adapter: "freelife.sacp.embodied_rover.v1",
+        simulation_scope: "deterministic_simulated_telemetry_policy_gate",
         event_type: "RUNTIME_HOT_SWAP",
         rover_id: this.roverId,
         network_mode: this.networkOnline ? "ONLINE_SYNCED" : "OFFLINE_AUTONOMOUS_SPOOL",

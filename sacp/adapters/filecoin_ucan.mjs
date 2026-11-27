@@ -1,15 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0
-// Filecoin ProPGF RFP 3 Capability-Control Bridge over SACP
-// W3C `did:key:z6Mk...` UCAN Delegated Invocation + Genuine Keccak-256 EIP-712 (input+output bound)
-// + Ed25519 & Pinned/Root-Bound WebAuthn P-256 Execution Receipts
+// Capability-Delegation & Execution Receipt Prototype Adapter over SACP (`ucan_jwt_prototype_v0`)
+// Implements W3C `did:key:z6Mk...` delegated capability DAGs (`prf` recursive verification with cycle guard),
+// single-schema Ethereum EIP-712 `AgentInvocation` digests (Keccak-256 verified against FIPS/EIP-712 vectors),
+// executor Ed25519 receipt signatures binding WebAuthn assertion digests, software-synthesized P-256 WebAuthn
+// assertions with ASN.1 DER <-> IEEE P1363 conversion and low-S canonical enforcement, explicit asset schemas
+// (`attoFIL` vs `USDFC`), and stateful `ExecutionBudgetLedger` replay/cumulative-spend enforcement.
+// Note: Custom JWT-shaped capability prototype (`ucan_jwt_prototype_v0`); upstream UCAN 1.0 DAG-CBOR `varsig`
+// envelopes, EVM `secp256k1` wallet signing, and hardware FIDO2 attestation are separate roadmap items.
 
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from "node:crypto";
+import {
+  createHash,
+  createHmac,
+  createPrivateKey,
+  createPublicKey,
+  generateKeyPairSync,
+  sign,
+  verify
+} from "node:crypto";
 import { writeFileSync, mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { cborSha256Hex, encodeCanonicalCbor } from "../cbor.mjs";
 import {
   decodeDidKeyEd25519,
-  generateEd25519Identity,
+  generateDeterministicEd25519Identity,
   importEd25519PublicKeyFromX,
   packSacpJumbf,
   sha256Hex,
@@ -19,8 +32,251 @@ import {
 const textEncoder = new TextEncoder();
 const MAX_UINT256 = (1n << 256n) - 1n;
 
+export const UCAN_PROTOTYPE_TOKEN_FORMAT = "ucan_jwt_prototype_v0";
+
+export const SUPPORTED_SPEND_ASSETS = Object.freeze({
+  attoFIL: Object.freeze({ asset: "attoFIL", kind: "native", chainId: 314, decimals: 18 }),
+  USDFC: Object.freeze({ asset: "USDFC", kind: "erc20", chainId: 314, decimals: 18 })
+});
+
 // ============================================================================
-// Pure-JS Keccak-256 (Ethereum pre-NIST 0x01 padding, zero external packages)
+// NIST P-256 Curve Constants, ASN.1 DER <-> IEEE P1363, Low-S & RFC 6979
+// ============================================================================
+const P256_FIELD_P = 0xffffffff00000001000000000000000000000000ffffffffffffffffffffffffn;
+const P256_CURVE_A = P256_FIELD_P - 3n;
+const P256_GX = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296n;
+const P256_GY = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5n;
+export const P256_CURVE_ORDER_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+export const P256_HALF_ORDER_N = P256_CURVE_ORDER_N >> 1n;
+
+function modPos(a, m) {
+  return ((a % m) + m) % m;
+}
+
+function modInv(a, m) {
+  let [oldR, r] = [modPos(a, m), m];
+  let [oldS, s] = [1n, 0n];
+  while (r !== 0n) {
+    const q = oldR / r;
+    [oldR, r] = [r, oldR - q * r];
+    [oldS, s] = [s, oldS - q * s];
+  }
+  if (oldR !== 1n) {
+    throw new Error("Modular inverse does not exist");
+  }
+  return modPos(oldS, m);
+}
+
+function p256PointAdd(p1, p2) {
+  if (!p1) return p2;
+  if (!p2) return p1;
+  const [x1, y1] = p1;
+  const [x2, y2] = p2;
+  if (x1 === x2) {
+    if (modPos(y1 + y2, P256_FIELD_P) === 0n) return null;
+    const lam = modPos((3n * x1 * x1 + P256_CURVE_A) * modInv(2n * y1, P256_FIELD_P), P256_FIELD_P);
+    const x3 = modPos(lam * lam - 2n * x1, P256_FIELD_P);
+    const y3 = modPos(lam * (x1 - x3) - y1, P256_FIELD_P);
+    return [x3, y3];
+  }
+  const lam = modPos((y2 - y1) * modInv(x2 - x1, P256_FIELD_P), P256_FIELD_P);
+  const x3 = modPos(lam * lam - x1 - x2, P256_FIELD_P);
+  const y3 = modPos(lam * (x1 - x3) - y1, P256_FIELD_P);
+  return [x3, y3];
+}
+
+function p256ScalarMultBase(kScalar) {
+  let result = null;
+  let addend = [P256_GX, P256_GY];
+  let n = kScalar;
+  while (n > 0n) {
+    if (n & 1n) result = p256PointAdd(result, addend);
+    addend = p256PointAdd(addend, addend);
+    n >>= 1n;
+  }
+  return result;
+}
+
+function bigIntTo32Bytes(n) {
+  return new Uint8Array(Buffer.from(n.toString(16).padStart(64, "0"), "hex"));
+}
+
+function bytesToBigInt(bytes) {
+  const u8 = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (u8.byteLength === 0) return 0n;
+  return BigInt("0x" + Buffer.from(u8).toString("hex"));
+}
+
+/**
+ * Checks whether a 64-byte IEEE P1363 P-256 signature `(r || s)` satisfies
+ * `1 <= r < N` and canonical low-S `1 <= s <= N / 2`.
+ */
+export function isCanonicalLowSP256P1363(sigP1363Bytes) {
+  const u8 = sigP1363Bytes instanceof Uint8Array ? sigP1363Bytes : new Uint8Array(sigP1363Bytes);
+  if (u8.byteLength !== 64) return false;
+  const r = bytesToBigInt(u8.subarray(0, 32));
+  const s = bytesToBigInt(u8.subarray(32, 64));
+  return r >= 1n && r < P256_CURVE_ORDER_N && s >= 1n && s <= P256_HALF_ORDER_N;
+}
+
+/**
+ * Normalizes a valid 64-byte IEEE P1363 P-256 signature `(r || s)` into canonical low-S form (`s <= N / 2`).
+ */
+export function normalizeP256P1363LowS(sigP1363Bytes) {
+  const u8 = sigP1363Bytes instanceof Uint8Array ? sigP1363Bytes : new Uint8Array(sigP1363Bytes);
+  if (u8.byteLength !== 64) {
+    throw new Error(`Invalid P-256 P1363 signature length ${u8.byteLength}`);
+  }
+  const r = bytesToBigInt(u8.subarray(0, 32));
+  let s = bytesToBigInt(u8.subarray(32, 64));
+  if (r < 1n || r >= P256_CURVE_ORDER_N || s < 1n || s >= P256_CURVE_ORDER_N) {
+    throw new Error("P-256 signature scalar r or s out of range [1, N-1]");
+  }
+  if (s > P256_HALF_ORDER_N) {
+    s = P256_CURVE_ORDER_N - s;
+  }
+  const out = new Uint8Array(64);
+  out.set(bigIntTo32Bytes(r), 0);
+  out.set(bigIntTo32Bytes(s), 32);
+  return out;
+}
+
+function encodeDerUnsignedInteger(raw32Bytes) {
+  let start = 0;
+  while (start < raw32Bytes.length - 1 && raw32Bytes[start] === 0x00) {
+    start++;
+  }
+  const trimmed = raw32Bytes.subarray(start);
+  const needsZeroPad = (trimmed[0] & 0x80) !== 0;
+  const bodyLen = trimmed.length + (needsZeroPad ? 1 : 0);
+  const out = new Uint8Array(2 + bodyLen);
+  out[0] = 0x02;
+  out[1] = bodyLen;
+  if (needsZeroPad) {
+    out[2] = 0x00;
+    out.set(trimmed, 3);
+  } else {
+    out.set(trimmed, 2);
+  }
+  return out;
+}
+
+function decodeDerUnsignedInteger32(derBytes, offset) {
+  if (offset + 2 > derBytes.length || derBytes[offset] !== 0x02) {
+    throw new Error("Malformed ASN.1 DER ECDSA INTEGER tag");
+  }
+  const len = derBytes[offset + 1];
+  if (len === 0 || len > 33 || offset + 2 + len > derBytes.length) {
+    throw new Error("Invalid ASN.1 DER ECDSA INTEGER length");
+  }
+  const body = derBytes.subarray(offset + 2, offset + 2 + len);
+  if ((body[0] & 0x80) !== 0) {
+    throw new Error("Negative ASN.1 DER ECDSA INTEGER forbidden");
+  }
+  if (body.length > 1 && body[0] === 0x00 && (body[1] & 0x80) === 0) {
+    throw new Error("Non-minimal leading zero in ASN.1 DER ECDSA INTEGER");
+  }
+  const raw = body[0] === 0x00 ? body.subarray(1) : body;
+  if (raw.length > 32) {
+    throw new Error("ASN.1 DER ECDSA INTEGER exceeds 32 bytes");
+  }
+  const out32 = new Uint8Array(32);
+  out32.set(raw, 32 - raw.length);
+  const val = bytesToBigInt(out32);
+  if (val < 1n || val >= P256_CURVE_ORDER_N) {
+    throw new Error("ASN.1 DER ECDSA scalar out of curve bounds [1, N-1]");
+  }
+  return { bytes32: out32, nextOffset: offset + 2 + len };
+}
+
+/**
+ * Converts a 64-byte IEEE P1363 `(r || s)` P-256 signature to strict minimal ASN.1 DER `SEQUENCE { r, s }`.
+ */
+export function p256P1363ToDer(sigP1363Bytes) {
+  const u8 = sigP1363Bytes instanceof Uint8Array ? sigP1363Bytes : new Uint8Array(sigP1363Bytes);
+  if (u8.byteLength !== 64) {
+    throw new Error(`Expected 64-byte P1363 signature, got ${u8.byteLength}`);
+  }
+  const rVal = bytesToBigInt(u8.subarray(0, 32));
+  const sVal = bytesToBigInt(u8.subarray(32, 64));
+  if (rVal < 1n || rVal >= P256_CURVE_ORDER_N || sVal < 1n || sVal >= P256_CURVE_ORDER_N) {
+    throw new Error("P-256 signature scalar out of range [1, N-1]");
+  }
+  const rDer = encodeDerUnsignedInteger(u8.subarray(0, 32));
+  const sDer = encodeDerUnsignedInteger(u8.subarray(32, 64));
+  const seqLen = rDer.length + sDer.length;
+  const out = new Uint8Array(2 + seqLen);
+  out[0] = 0x30;
+  out[1] = seqLen;
+  out.set(rDer, 2);
+  out.set(sDer, 2 + rDer.length);
+  return out;
+}
+
+/**
+ * Converts a strict minimal ASN.1 DER P-256 ECDSA signature (as emitted by WebAuthn authenticators)
+ * into a 64-byte IEEE P1363 `(r || s)` byte array.
+ */
+export function p256DerToP1363(derSigBytes) {
+  const u8 = derSigBytes instanceof Uint8Array ? derSigBytes : new Uint8Array(derSigBytes);
+  if (u8.byteLength < 8 || u8.byteLength > 72 || u8[0] !== 0x30) {
+    throw new Error("Malformed ASN.1 DER ECDSA SEQUENCE header");
+  }
+  const seqLen = u8[1];
+  if (seqLen + 2 !== u8.byteLength) {
+    throw new Error("ASN.1 DER ECDSA SEQUENCE length mismatch or trailing bytes");
+  }
+  const rDecoded = decodeDerUnsignedInteger32(u8, 2);
+  const sDecoded = decodeDerUnsignedInteger32(u8, rDecoded.nextOffset);
+  if (sDecoded.nextOffset !== u8.byteLength) {
+    throw new Error("Trailing bytes inside ASN.1 DER ECDSA SEQUENCE");
+  }
+  const out = new Uint8Array(64);
+  out.set(rDecoded.bytes32, 0);
+  out.set(sDecoded.bytes32, 32);
+  return out;
+}
+
+function rfc6979SignLowSP256(privateScalarD, messageBytes) {
+  const h1 = createHash("sha256").update(messageBytes).digest();
+  const xBytes = Buffer.from(bigIntTo32Bytes(privateScalarD));
+  const h1ModBytes = Buffer.from(bigIntTo32Bytes(bytesToBigInt(h1) % P256_CURVE_ORDER_N));
+  let v = Buffer.alloc(32, 0x01);
+  let kHmac = Buffer.alloc(32, 0x00);
+  const hmacSha256 = (key, data) => createHmac("sha256", key).update(data).digest();
+
+  kHmac = hmacSha256(kHmac, Buffer.concat([v, Buffer.from([0x00]), xBytes, h1ModBytes]));
+  v = hmacSha256(kHmac, v);
+  kHmac = hmacSha256(kHmac, Buffer.concat([v, Buffer.from([0x01]), xBytes, h1ModBytes]));
+  v = hmacSha256(kHmac, v);
+
+  while (true) {
+    v = hmacSha256(kHmac, v);
+    const kCandidate = bytesToBigInt(v);
+    if (kCandidate >= 1n && kCandidate < P256_CURVE_ORDER_N) {
+      const pt = p256ScalarMultBase(kCandidate);
+      const r = pt[0] % P256_CURVE_ORDER_N;
+      if (r !== 0n) {
+        const z = bytesToBigInt(h1);
+        let s = modPos(modInv(kCandidate, P256_CURVE_ORDER_N) * (z + r * privateScalarD), P256_CURVE_ORDER_N);
+        if (s !== 0n) {
+          if (s > P256_HALF_ORDER_N) {
+            s = P256_CURVE_ORDER_N - s;
+          }
+          const out = new Uint8Array(64);
+          out.set(bigIntTo32Bytes(r), 0);
+          out.set(bigIntTo32Bytes(s), 32);
+          return out;
+        }
+      }
+    }
+    kHmac = hmacSha256(kHmac, Buffer.concat([v, Buffer.from([0x00])]));
+    v = hmacSha256(kHmac, v);
+  }
+}
+
+// ============================================================================
+// Pure-JS Keccak-256 (Ethereum pre-NIST 0x01 padding, verified vs official vectors)
 // ============================================================================
 const KECCAK_ROUNDS = 24;
 const KECCAK_RC = [
@@ -28,7 +284,7 @@ const KECCAK_RC = [
   0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
   0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
   0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
-  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000800an,
+  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
   0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n
 ];
 const KECCAK_ROTC = [
@@ -43,7 +299,7 @@ const MASK_64 = 0xffffffffffffffffn;
 
 function rotl64(x, n) {
   const s = BigInt(n);
-  return ((x << s) | (x >> (64n - s))) & MASK_64;
+  return ((x << s) | ((x & MASK_64) >> (64n - s))) & MASK_64;
 }
 
 function keccakF1600(state) {
@@ -76,14 +332,16 @@ function keccakF1600(state) {
 }
 
 export function keccak256Bytes(input) {
-  const msg = typeof input === "string" ? textEncoder.encode(input) : input;
+  const raw = typeof input === "string"
+    ? textEncoder.encode(input)
+    : new Uint8Array(input.buffer, input.byteOffset, input.byteLength);
   const rate = 136;
   const state = new Array(25).fill(0n);
 
-  const paddedLen = Math.ceil((msg.length + 1) / rate) * rate;
+  const paddedLen = Math.ceil((raw.length + 1) / rate) * rate;
   const buf = new Uint8Array(paddedLen);
-  buf.set(msg, 0);
-  buf[msg.length] ^= 0x01;
+  buf.set(raw, 0);
+  buf[raw.length] ^= 0x01;
   buf[paddedLen - 1] ^= 0x80;
 
   const dv = new DataView(buf.buffer);
@@ -133,21 +391,98 @@ function concatBytes(arrays) {
 }
 
 /**
- * Computes deterministic Ethereum EIP-712 typed-data digest (`\x19\x01 || domainSep || structHash`)
- * binding BOTH `inputSha256` and `outputSha256` alongside `spendAttoFil` and `expiresAtUnix`.
+ * Verifies the local Keccak-256 and EIP-712 encoder against the canonical `Mail` typed-data
+ * reference vector from the official Ethereum EIP-712 specification.
+ */
+export function verifyOfficialEip712MailVector() {
+  const addrWord = (hexAddr) => {
+    const w = new Uint8Array(32);
+    w.set(Buffer.from(hexAddr.replace(/^0x/i, ""), "hex"), 12);
+    return w;
+  };
+  const domainType = keccak256Bytes(
+    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
+  );
+  const domainSep = keccak256Bytes(concatBytes([
+    domainType,
+    keccak256Bytes("Ether Mail"),
+    keccak256Bytes("1"),
+    encodeUint256Word(1),
+    addrWord("0xCcCCccccCCCCcCCCCCCcCcCccCcCCCcCcccccccC")
+  ]));
+  const personType = keccak256Bytes("Person(string name,address wallet)");
+  const mailType = keccak256Bytes("Mail(Person from,Person to,string contents)Person(string name,address wallet)");
+  const fromHash = keccak256Bytes(concatBytes([
+    personType,
+    keccak256Bytes("Cow"),
+    addrWord("0xCD2a3d9F938E13CD947Ec05AbC7FE734Df8DD826")
+  ]));
+  const toHash = keccak256Bytes(concatBytes([
+    personType,
+    keccak256Bytes("Bob"),
+    addrWord("0xbBbBBBBbbBBBbbbBbbBbbbbBBbBbbbbBbBbbBBbB")
+  ]));
+  const structHash = keccak256Bytes(concatBytes([
+    mailType,
+    fromHash,
+    toHash,
+    keccak256Bytes("Hello, Bob!")
+  ]));
+  const digest = keccak256Bytes(concatBytes([new Uint8Array([0x19, 0x01]), domainSep, structHash]));
+
+  const domainSeparatorHex = "0x" + Buffer.from(domainSep).toString("hex");
+  const structHashHex = "0x" + Buffer.from(structHash).toString("hex");
+  const digestHex = "0x" + Buffer.from(digest).toString("hex");
+
+  return {
+    passed: (
+      keccak256Hex("") === "0xc5d2460186f7233c927e7db2dcc703c0e500b653ca82273b7bfad8045d85a470" &&
+      keccak256Hex("abc") === "0x4e03657aea45a94fc7d47ba826c8d667c0d1e6e33a64a036ec44f58fa12d6c45" &&
+      domainSeparatorHex === "0xf2cee375fa42b42143804025fc449deafd50cc031ca257e0b194a650a912090f" &&
+      structHashHex === "0xc52c0ee5d84264471806290a3f2c4cecfc5490626bf912d01f240d7a274b371e" &&
+      digestHex === "0xbe609aee343fb3c4b28e1df9e632fca64fcfaede20f02e86244efddf30957bd2"
+    ),
+    domainSeparatorHex,
+    structHashHex,
+    digestHex
+  };
+}
+
+/**
+ * Single-schema EIP-712 typed-data digest prototype (`AgentInvocation`).
+ * Hashes `\x19\x01 || domainSeparator || structHash` binding `tokenDigest`, `resource`, `action`,
+ * `toolName`, `spendAsset`, `spendAmount`, `inputSha256`, `outputSha256`, and `expiresAtUnix`.
+ * Note: In this v0.1.1 prototype, the resulting digest is signed by the executor's Ed25519 key
+ * (and optional WebAuthn P-256 assertion), rather than an EVM `secp256k1` wallet signature.
  */
 export function computeEip712InvocationDigest({
   chainId = 314,
   verifyingContract = "0x5ac0000000000000000000000000000000000314",
-  ucanCid,
+  tokenDigest,
+  ucanCid = undefined,
+  nonce = "inv-default",
   resource,
   action,
   toolName,
+  spendAsset = "attoFIL",
+  spendAmount = undefined,
   spendAttoFil = 0n,
   inputSha256Hex,
   outputSha256Hex,
   expiresAtUnix
 }) {
+  const effectiveTokenDigest = String(tokenDigest ?? ucanCid ?? "");
+  if (!effectiveTokenDigest) {
+    throw new Error("computeEip712InvocationDigest requires tokenDigest");
+  }
+  if (typeof nonce !== "string" || nonce.length === 0) {
+    throw new Error("computeEip712InvocationDigest requires a non-empty string nonce");
+  }
+  const effectiveSpendAmount = spendAmount !== undefined ? spendAmount : spendAttoFil;
+  if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
+    throw new Error(`Unsupported spendAsset '${String(spendAsset)}'`);
+  }
+
   const domainTypeHash = keccak256Bytes(
     "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"
   );
@@ -164,7 +499,7 @@ export function computeEip712InvocationDigest({
   ]));
 
   const invocationTypeHash = keccak256Bytes(
-    "AgentInvocation(string ucanCid,string resource,string action,string toolName,uint256 spendAttoFil,bytes32 inputSha256,bytes32 outputSha256,uint256 expiresAtUnix)"
+    "AgentInvocation(string tokenDigest,string nonce,string resource,string action,string toolName,string spendAsset,uint256 spendAmount,bytes32 inputSha256,bytes32 outputSha256,uint256 expiresAtUnix)"
   );
   const inputBytes32 = Buffer.from(String(inputSha256Hex).replace(/^0x/i, "").padStart(64, "0"), "hex");
   const outputBytes32 = Buffer.from(String(outputSha256Hex).replace(/^0x/i, "").padStart(64, "0"), "hex");
@@ -174,11 +509,13 @@ export function computeEip712InvocationDigest({
 
   const structHash = keccak256Bytes(concatBytes([
     invocationTypeHash,
-    keccak256Bytes(ucanCid),
+    keccak256Bytes(effectiveTokenDigest),
+    keccak256Bytes(nonce),
     keccak256Bytes(resource),
     keccak256Bytes(action),
     keccak256Bytes(toolName),
-    encodeUint256Word(spendAttoFil),
+    keccak256Bytes(spendAsset),
+    encodeUint256Word(effectiveSpendAmount),
     new Uint8Array(inputBytes32),
     new Uint8Array(outputBytes32),
     encodeUint256Word(expiresAtUnix)
@@ -191,6 +528,7 @@ export function computeEip712InvocationDigest({
   ]));
 
   return {
+    schemaScope: "single_schema_eip712_digest_prototype",
     domainSeparatorHex: "0x" + Buffer.from(domainSeparator).toString("hex"),
     structHashHex: "0x" + Buffer.from(structHash).toString("hex"),
     eip712DigestBytes: digestBytes,
@@ -199,7 +537,7 @@ export function computeEip712InvocationDigest({
 }
 
 // ============================================================================
-// WebAuthn P-256 Hardware Passkey Identity, JWK Pinning & Strict Verification
+// Software-Synthesized WebAuthn P-256 Passkey Assertions, DER/P1363 & Low-S
 // ============================================================================
 export function computeWebAuthnJwkSha256(jwk) {
   if (!jwk || jwk.kty !== "EC" || jwk.crv !== "P-256" || !jwk.x || !jwk.y) {
@@ -208,13 +546,31 @@ export function computeWebAuthnJwkSha256(jwk) {
   return cborSha256Hex({ crv: "P-256", kty: "EC", x: String(jwk.x), y: String(jwk.y) });
 }
 
-export function generateWebAuthnP256Identity(credentialId = "webauthn-cred-sacp-01") {
+export function computeWebAuthnAssertionSha256(assertion) {
+  if (!assertion || typeof assertion !== "object") return "none";
+  return cborSha256Hex({
+    credentialId: String(assertion.credentialId || ""),
+    rpId: String(assertion.rpId || ""),
+    origin: String(assertion.origin || ""),
+    publicKeyJwkSha256: computeWebAuthnJwkSha256(assertion.publicKeyJwk),
+    authenticatorDataB64u: String(assertion.authenticatorDataB64u || ""),
+    clientDataJSONB64u: String(assertion.clientDataJSONB64u || ""),
+    signatureP1363B64u: String(assertion.signatureP1363B64u || "")
+  });
+}
+
+/**
+ * Generates a software P-256 keypair for WebAuthn assertion testing.
+ * Note: Software-synthesized test keypair, not a hardware-attested FIDO2 authenticator.
+ */
+export function generateWebAuthnP256Identity(credentialId = "synthetic-p256-passkey-01") {
   const { publicKey, privateKey } = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
   const pubJwk = publicKey.export({ format: "jwk" });
   const privJwk = privateKey.export({ format: "jwk" });
   const publicKeyJwk = { kty: "EC", crv: "P-256", x: pubJwk.x, y: pubJwk.y };
   return {
     credentialId,
+    synthesizedSoftwareKey: true,
     kty: "EC",
     crv: "P-256",
     x: pubJwk.x,
@@ -227,14 +583,54 @@ export function generateWebAuthnP256Identity(credentialId = "webauthn-cred-sacp-
   };
 }
 
+/**
+ * Generates a reproducible software P-256 keypair from a deterministic seed label for test fixtures.
+ */
+export function generateDeterministicWebAuthnP256Identity(
+  credentialId = "synthetic-p256-passkey-01",
+  seedLabel = credentialId
+) {
+  const seedHash = createHash("sha256").update(`sacp.deterministic.p256.v1:${String(seedLabel)}`).digest();
+  const scalarD = (bytesToBigInt(seedHash) % (P256_CURVE_ORDER_N - 1n)) + 1n;
+  const [qx, qy] = p256ScalarMultBase(scalarD);
+  const xB64u = Buffer.from(bigIntTo32Bytes(qx)).toString("base64url");
+  const yB64u = Buffer.from(bigIntTo32Bytes(qy)).toString("base64url");
+  const dB64u = Buffer.from(bigIntTo32Bytes(scalarD)).toString("base64url");
+  const publicKeyJwk = { kty: "EC", crv: "P-256", x: xB64u, y: yB64u };
+  const publicKey = createPublicKey({ key: publicKeyJwk, format: "jwk" });
+  const privateKey = createPrivateKey({ key: { ...publicKeyJwk, d: dB64u }, format: "jwk" });
+
+  return {
+    credentialId,
+    synthesizedSoftwareKey: true,
+    kty: "EC",
+    crv: "P-256",
+    x: xB64u,
+    y: yB64u,
+    d: dB64u,
+    publicKeyJwk,
+    jwkSha256: computeWebAuthnJwkSha256(publicKeyJwk),
+    publicKey,
+    privateKey
+  };
+}
+
+/**
+ * Produces a deterministic software-synthesized WebAuthn P-256 assertion (RFC 6979 low-S canonical)
+ * emitting both IEEE P1363 (`signatureP1363B64u`) and ASN.1 DER (`signatureDerB64u`) encodings.
+ */
 export function signWebAuthnAssertion({
   p256Signer,
   challengeBytes,
   rpId = "sacp.freelifeai.local",
-  origin = "https://sacp.freelifeai.local"
+  origin = "https://sacp.freelifeai.local",
+  flags = 0x05,
+  signCount = 1
 }) {
   const rpIdHash = createHash("sha256").update(rpId).digest();
-  const flagsAndCount = Buffer.from([0x05, 0x00, 0x00, 0x00, 0x01]);
+  const flagsAndCount = Buffer.alloc(5);
+  flagsAndCount[0] = flags & 0xff;
+  flagsAndCount.writeUInt32BE(signCount >>> 0, 1);
   const authenticatorData = Buffer.concat([rpIdHash, flagsAndCount]);
 
   const clientDataObj = {
@@ -247,22 +643,26 @@ export function signWebAuthnAssertion({
   const clientDataHash = createHash("sha256").update(clientDataJSON).digest();
   const signedPayload = Buffer.concat([authenticatorData, clientDataHash]);
 
-  const privKey = p256Signer.privateKey || createPrivateKey({
-    key: { kty: "EC", crv: "P-256", x: p256Signer.x, y: p256Signer.y, d: p256Signer.d },
-    format: "jwk"
-  });
-  const sigP1363 = sign("sha256", signedPayload, { key: privKey, dsaEncoding: "ieee-p1363" });
+  const dB64u = p256Signer.d || p256Signer.privateKey?.export({ format: "jwk" })?.d;
+  if (!dB64u) {
+    throw new Error("signWebAuthnAssertion requires P-256 private scalar d");
+  }
+  const scalarD = bytesToBigInt(Buffer.from(dB64u, "base64url"));
+  const sigP1363 = rfc6979SignLowSP256(scalarD, signedPayload);
+  const sigDer = p256P1363ToDer(sigP1363);
   const publicKeyJwk = { kty: "EC", crv: "P-256", x: p256Signer.x, y: p256Signer.y };
 
   return {
-    credentialId: p256Signer.credentialId,
+    credentialId: p256Signer.credentialId || "synthetic-p256-passkey-01",
+    assertionKind: "software_synthesized_webauthn_p256_test_assertion",
     rpId,
     origin,
     publicKeyJwk,
     publicKeyJwkSha256: computeWebAuthnJwkSha256(publicKeyJwk),
     authenticatorDataB64u: authenticatorData.toString("base64url"),
     clientDataJSONB64u: clientDataJSON.toString("base64url"),
-    signatureP1363B64u: sigP1363.toString("base64url")
+    signatureP1363B64u: Buffer.from(sigP1363).toString("base64url"),
+    signatureDerB64u: Buffer.from(sigDer).toString("base64url")
   };
 }
 
@@ -271,11 +671,16 @@ export function verifyWebAuthnAssertion({
   expectedChallengeBytes,
   expectedRpId = "sacp.freelifeai.local",
   expectedOrigin = "https://sacp.freelifeai.local",
-  expectedJwkSha256 = null
+  expectedJwkSha256 = null,
+  expectedCredentialId = null,
+  requireUserVerification = false
 }) {
   try {
     if (!assertion || !assertion.publicKeyJwk) {
       return { valid: false, reason: "missing_webauthn_assertion_or_jwk" };
+    }
+    if (expectedCredentialId && assertion.credentialId !== expectedCredentialId) {
+      return { valid: false, reason: "webauthn_credential_id_mismatch" };
     }
     const actualJwkSha = computeWebAuthnJwkSha256(assertion.publicKeyJwk);
     if (expectedJwkSha256 && actualJwkSha !== expectedJwkSha256) {
@@ -284,20 +689,41 @@ export function verifyWebAuthnAssertion({
 
     const authenticatorData = Buffer.from(assertion.authenticatorDataB64u, "base64url");
     const clientDataJSON = Buffer.from(assertion.clientDataJSONB64u, "base64url");
-    const signatureP1363 = Buffer.from(assertion.signatureP1363B64u, "base64url");
+
+    let signatureP1363;
+    if (assertion.signatureP1363B64u) {
+      signatureP1363 = new Uint8Array(Buffer.from(assertion.signatureP1363B64u, "base64url"));
+      if (assertion.signatureDerB64u) {
+        const fromDer = p256DerToP1363(Buffer.from(assertion.signatureDerB64u, "base64url"));
+        if (!Buffer.from(signatureP1363).equals(Buffer.from(fromDer))) {
+          return { valid: false, reason: "conflicting_der_and_p1363_webauthn_signatures" };
+        }
+      }
+    } else if (assertion.signatureDerB64u) {
+      signatureP1363 = p256DerToP1363(Buffer.from(assertion.signatureDerB64u, "base64url"));
+    } else {
+      return { valid: false, reason: "missing_webauthn_p256_signature" };
+    }
 
     if (authenticatorData.length < 37) {
       return { valid: false, reason: "short_authenticator_data" };
     }
-    if (signatureP1363.length !== 64) {
+    if (signatureP1363.byteLength !== 64) {
       return { valid: false, reason: "invalid_p256_p1363_sig_length" };
     }
+    if (!isCanonicalLowSP256P1363(signatureP1363)) {
+      return { valid: false, reason: "non_canonical_high_s_p256_signature" };
+    }
+
     const expectedRpHash = createHash("sha256").update(expectedRpId).digest();
     if (!authenticatorData.subarray(0, 32).equals(expectedRpHash)) {
       return { valid: false, reason: "rp_id_hash_mismatch" };
     }
     if ((authenticatorData[32] & 0x01) === 0) {
       return { valid: false, reason: "user_presence_flag_missing" };
+    }
+    if (requireUserVerification && (authenticatorData[32] & 0x04) === 0) {
+      return { valid: false, reason: "user_verification_flag_missing" };
     }
 
     const clientData = JSON.parse(clientDataJSON.toString("utf8"));
@@ -321,15 +747,17 @@ export function verifyWebAuthnAssertion({
       key: assertion.publicKeyJwk,
       format: "jwk"
     });
-    const ok = verify("sha256", signedPayload, { key: pubKey, dsaEncoding: "ieee-p1363" }, signatureP1363);
-    return ok ? { valid: true, reason: "webauthn_p256_verified", jwkSha256: actualJwkSha } : { valid: false, reason: "webauthn_p256_sig_invalid" };
+    const ok = verify("sha256", signedPayload, { key: pubKey, dsaEncoding: "ieee-p1363" }, Buffer.from(signatureP1363));
+    return ok
+      ? { valid: true, reason: "webauthn_p256_verified", jwkSha256: actualJwkSha }
+      : { valid: false, reason: "webauthn_p256_sig_invalid" };
   } catch (err) {
     return { valid: false, reason: `webauthn_error:${err.message}` };
   }
 }
 
 // ============================================================================
-// Segment-Safe Resource Wildcard & UCAN Attenuation Verification
+// Segment-Safe Resource Wildcard, Asset Schema & Capability Attenuation
 // ============================================================================
 export function hasPathTraversal(uriStr) {
   if (typeof uriStr !== "string" || uriStr.length === 0) return true;
@@ -354,6 +782,31 @@ export function checkResourceScopeMatch(grantedWith, targetWith) {
   return targetWith === grantedWith;
 }
 
+function extractCapabilitySpendPolicy(nb = {}) {
+  const hasAttoFil = nb.maxSpendAttoFil !== undefined;
+  const hasGeneric = nb.maxSpendAmount !== undefined;
+  if (!hasAttoFil && !hasGeneric) {
+    return { constrained: false, spendAsset: nb.spendAsset || null, maxAmount: null };
+  }
+  const spendAsset = nb.spendAsset || "attoFIL";
+  if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
+    return { invalid: true, reason: "unsupported_capability_spend_asset" };
+  }
+  if (hasAttoFil && spendAsset !== "attoFIL") {
+    return { invalid: true, reason: "conflicting_attofil_cap_and_spend_asset" };
+  }
+  let maxAmount;
+  try {
+    maxAmount = BigInt(hasGeneric ? nb.maxSpendAmount : nb.maxSpendAttoFil);
+  } catch {
+    return { invalid: true, reason: "invalid_capability_max_spend_integer" };
+  }
+  if (maxAmount < 0n || maxAmount > MAX_UINT256) {
+    return { invalid: true, reason: "capability_max_spend_out_of_range" };
+  }
+  return { constrained: true, spendAsset, maxAmount };
+}
+
 export function checkCapabilityAttenuation(parentCap, childCap) {
   if (!parentCap || !childCap) {
     return { ok: false, reason: "missing_capability_entry" };
@@ -371,20 +824,27 @@ export function checkCapabilityAttenuation(parentCap, childCap) {
       return { ok: false, reason: "unauthorized_tool_escalation_in_delegation" };
     }
   }
-  if (pNb.maxSpendAttoFil !== undefined) {
-    const pMax = BigInt(pNb.maxSpendAttoFil);
-    if (pMax < 0n || pMax > MAX_UINT256) {
-      return { ok: false, reason: "invalid_parent_max_spend" };
-    }
-    if (cNb.maxSpendAttoFil === undefined) {
+  const pSpend = extractCapabilitySpendPolicy(pNb);
+  const cSpend = extractCapabilitySpendPolicy(cNb);
+  if (pSpend.invalid) return { ok: false, reason: pSpend.reason };
+  if (cSpend.invalid) return { ok: false, reason: cSpend.reason };
+
+  if (pSpend.spendAsset && cSpend.spendAsset && pSpend.spendAsset !== cSpend.spendAsset) {
+    return { ok: false, reason: "spend_asset_mismatch_in_delegation" };
+  }
+  if (pSpend.constrained) {
+    if (!cSpend.constrained || cSpend.spendAsset !== pSpend.spendAsset) {
       return { ok: false, reason: "missing_child_spend_cap_attenuation" };
     }
-    const cMax = BigInt(cNb.maxSpendAttoFil);
-    if (cMax < 0n || cMax > pMax) {
+    if (cSpend.maxAmount > pSpend.maxAmount) {
       return { ok: false, reason: "unauthorized_spend_escalation_in_delegation" };
     }
   }
   return { ok: true };
+}
+
+export function computePrototypeTokenDigest(token) {
+  return `sha256:${sha256Hex(String(token))}`;
 }
 
 export function issueUcanToken({
@@ -401,16 +861,36 @@ export function issueUcanToken({
   if (issDecoded.publicKeyX !== issuerSigner.publicKeyX) {
     throw new Error("issuerSigner.keyId did:key does not match issuerSigner.publicKeyX");
   }
-  // Ensure audienceDid is also a valid W3C did:key
   decodeDidKeyEd25519(audienceDid);
+  if (!Number.isSafeInteger(expiresAtUnix) || !Number.isSafeInteger(notBeforeUnix)) {
+    throw new TypeError("issueUcanToken requires integer notBeforeUnix and expiresAtUnix");
+  }
 
-  const header = { alg: "EdDSA", typ: "JWT", ucv: "0.10.0" };
+  // Bind `require_webauthn: true` into signed root facts whenever `webauthn_jwk_sha256` is configured
+  const normalizedFacts = Array.isArray(facts)
+    ? facts.map(f => {
+        if (f && typeof f === "object" && typeof f.webauthn_jwk_sha256 === "string") {
+          return {
+            ...f,
+            require_webauthn: f.require_webauthn ?? true
+          };
+        }
+        return f;
+      })
+    : [];
+
+  const header = {
+    alg: "EdDSA",
+    typ: "JWT",
+    ucv: "0.10.0",
+    token_format: UCAN_PROTOTYPE_TOKEN_FORMAT
+  };
   const payload = {
     iss: issuerSigner.keyId,
     iss_pub_x: issuerSigner.publicKeyX,
     aud: audienceDid,
     att: capabilities,
-    fct: facts,
+    fct: normalizedFacts,
     nbf: notBeforeUnix,
     exp: expiresAtUnix,
     nnc: nonce,
@@ -421,8 +901,15 @@ export function issueUcanToken({
   const signingInput = `${hB64}.${pB64}`;
   const sig = sign(null, Buffer.from(signingInput, "utf8"), issuerSigner.privateKey).toString("base64url");
   const token = `${signingInput}.${sig}`;
-  const cid = `bafyucan${sha256Hex(token).slice(0, 32)}`;
-  return { token, cid, header, payload };
+  const prototype_token_digest = computePrototypeTokenDigest(token);
+
+  return {
+    token,
+    token_format: UCAN_PROTOTYPE_TOKEN_FORMAT,
+    prototype_token_digest,
+    header,
+    payload
+  };
 }
 
 function parseAndVerifySingleUcanJwt(token) {
@@ -440,20 +927,35 @@ function parseAndVerifySingleUcanJwt(token) {
   if (payload.iss_pub_x !== undefined && payload.iss_pub_x !== issDid.publicKeyX) {
     throw new Error("iss_did_key_pub_x_mismatch");
   }
-  // Validate `aud` is also a structurally valid W3C `did:key`
   decodeDidKeyEd25519(payload.aud);
 
   const pubKey = importEd25519PublicKeyFromX(issDid.publicKeyX);
   const ok = verify(null, Buffer.from(`${parts[0]}.${parts[1]}`, "utf8"), pubKey, sigBytes);
   if (!ok) throw new Error("invalid_ucan_ed25519_signature");
-  return { header, payload, issPublicKeyX: issDid.publicKeyX, cid: `bafyucan${sha256Hex(token).slice(0, 32)}` };
+  const prototype_token_digest = computePrototypeTokenDigest(token);
+  return {
+    header,
+    payload,
+    issPublicKeyX: issDid.publicKeyX,
+    prototype_token_digest
+  };
+}
+
+function buildReceiptEd25519SigningPreimage(eip712DigestHex, webauthnAssertionSha256) {
+  return encodeCanonicalCbor([
+    "sacp.ucan.receipt.ed25519.v1",
+    String(eip712DigestHex),
+    String(webauthnAssertionSha256 || "none")
+  ]);
 }
 
 export function createUcanExecutionReceipt({
   ucanToken,
   invocation,
   executorEd25519Signer,
-  delegatorWebAuthnP256Signer = null
+  delegatorWebAuthnP256Signer = null,
+  validFrom = "2026-01-01T00:00:00Z",
+  validUntil = "2028-01-01T00:00:00Z"
 }) {
   const execDid = decodeDidKeyEd25519(executorEd25519Signer.keyId);
   if (execDid.publicKeyX !== executorEd25519Signer.publicKeyX) {
@@ -464,27 +966,34 @@ export function createUcanExecutionReceipt({
   const inputSha = sha256Hex(encodeCanonicalCbor(invocation.inputPayload ?? {}));
   const outputSha = sha256Hex(encodeCanonicalCbor(invocation.outputPayload ?? {}));
 
-  const spendBig = BigInt(invocation.spendAttoFil ?? 0);
+  const spendAsset = invocation.spendAsset || "attoFIL";
+  if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
+    throw new Error(`Unsupported invocation spendAsset '${String(spendAsset)}'`);
+  }
+  const rawAmount = invocation.spendAmount !== undefined
+    ? invocation.spendAmount
+    : (invocation.spendAttoFil ?? 0);
+  const spendBig = BigInt(rawAmount);
   if (spendBig < 0n || spendBig > MAX_UINT256) {
-    throw new RangeError("spendAttoFil must be non-negative uint256");
+    throw new RangeError("Invocation spend amount must be non-negative uint256");
   }
 
+  const invocationNonce = invocation.nonce
+    ? String(invocation.nonce)
+    : `inv-${sha256Hex(`${parsedLeaf.prototype_token_digest}:${invocation.resource}:${invocation.action}:${invocation.toolName}:${spendAsset}:${spendBig.toString()}:${inputSha}:${outputSha}`).slice(0, 24)}`;
+
   const eip712 = computeEip712InvocationDigest({
-    ucanCid: parsedLeaf.cid,
+    tokenDigest: parsedLeaf.prototype_token_digest,
+    nonce: invocationNonce,
     resource: invocation.resource,
     action: invocation.action,
     toolName: invocation.toolName,
-    spendAttoFil: spendBig,
+    spendAsset,
+    spendAmount: spendBig,
     inputSha256Hex: inputSha,
     outputSha256Hex: outputSha,
     expiresAtUnix: parsedLeaf.payload.exp
   });
-
-  const ed25519ReceiptSig = sign(
-    null,
-    Buffer.from(eip712.eip712DigestBytes),
-    executorEd25519Signer.privateKey
-  ).toString("base64url");
 
   const webauthnAssertion = delegatorWebAuthnP256Signer
     ? signWebAuthnAssertion({
@@ -492,35 +1001,61 @@ export function createUcanExecutionReceipt({
         challengeBytes: eip712.eip712DigestBytes
       })
     : null;
+  const webauthnAssertionSha256 = computeWebAuthnAssertionSha256(webauthnAssertion);
+
+  // Bind BOTH `eip712.eip712DigestHex` AND `webauthnAssertionSha256` inside the Ed25519 signature preimage!
+  const ed25519Preimage = buildReceiptEd25519SigningPreimage(
+    eip712.eip712DigestHex,
+    webauthnAssertionSha256
+  );
+  const ed25519ReceiptSig = sign(
+    null,
+    Buffer.from(ed25519Preimage),
+    executorEd25519Signer.privateKey
+  ).toString("base64url");
+
+  const assetMeta = SUPPORTED_SPEND_ASSETS[spendAsset];
+  const invocationBody = {
+    nonce: invocationNonce,
+    resource: invocation.resource,
+    action: invocation.action,
+    tool_name: invocation.toolName,
+    spend_asset: spendAsset,
+    spend_asset_kind: assetMeta.kind,
+    spend_chain_id: assetMeta.chainId,
+    spend_decimals: assetMeta.decimals,
+    spend_amount: spendBig.toString(),
+    ...(spendAsset === "attoFIL" ? { spend_atto_fil: spendBig.toString() } : {}),
+    input_sha256: inputSha,
+    output_sha256: outputSha
+  };
 
   const receiptBody = {
-    schema: "filecoin.propgf.rfp3.ucan_execution_receipt.v1",
+    schema: "filecoin.propgf.rfp3.ucan_execution_receipt.v2",
+    token_format: UCAN_PROTOTYPE_TOKEN_FORMAT,
     ucan_token: ucanToken,
-    ucan_cid: parsedLeaf.cid,
-    invocation: {
-      resource: invocation.resource,
-      action: invocation.action,
-      tool_name: invocation.toolName,
-      spend_atto_fil: spendBig.toString(),
-      input_sha256: inputSha,
-      output_sha256: outputSha
-    },
+    prototype_token_digest: parsedLeaf.prototype_token_digest,
+    invocation: invocationBody,
     eip712: {
+      schema_scope: eip712.schemaScope,
       domain_separator: eip712.domainSeparatorHex,
       struct_hash: eip712.structHashHex,
       digest: eip712.eip712DigestHex
     },
     executor_did: executorEd25519Signer.keyId,
     executor_pub_x: executorEd25519Signer.publicKeyX,
+    webauthn_assertion_sha256: webauthnAssertionSha256,
     ed25519_eip712_sig_b64u: ed25519ReceiptSig,
     webauthn_p256_assertion: webauthnAssertion
   };
 
   const jumbf = packSacpJumbf({
     capsule: {
-      capsule_id: `ucan-rcpt-${parsedLeaf.cid.slice(-12)}`,
+      capsule_id: `ucan-rcpt-${parsedLeaf.prototype_token_digest.slice(-12)}`,
       dag_node_hash: sha256Hex(encodeCanonicalCbor(receiptBody)),
-      adapter: "filecoin.propgf.rfp3.v1",
+      adapter: "filecoin.propgf.rfp3.v2",
+      valid_from: validFrom,
+      valid_until: validUntil,
       receipt: receiptBody
     },
     signer: executorEd25519Signer
@@ -533,21 +1068,117 @@ export function createUcanExecutionReceipt({
   };
 }
 
+/**
+ * Stateful in-process replay-nonce and cumulative capability budget ledger.
+ * Prevents multi-receipt overspend against leaf or ancestor proof tokens and blocks replayed nonces.
+ */
+export class ExecutionBudgetLedger {
+  constructor() {
+    this.usedNonces = new Set();
+    this.usedDigests = new Set();
+    this.cumulativeSpend = new Map();
+  }
+
+  getCumulativeSpend(tokenDigest, spendAsset = "attoFIL") {
+    return this.cumulativeSpend.get(`${tokenDigest}:${spendAsset}`) ?? 0n;
+  }
+
+  _checkAndCommitVerifiedInvocation({
+    executorDid,
+    invocationNonce,
+    eip712DigestHex,
+    spendAsset,
+    spendAmountBig,
+    verifiedDagNodes,
+    invocationResource,
+    invocationAction
+  }) {
+    const nonceKey = `${executorDid}:${invocationNonce}`;
+    if (!invocationNonce || this.usedNonces.has(nonceKey) || this.usedDigests.has(eip712DigestHex)) {
+      return { ok: false, reason: "replay_invocation_nonce_detected" };
+    }
+
+    // Check cumulative spend against every token in the verified proof DAG that bounds this invocation
+    const updates = [];
+    const seenDigests = new Set();
+    for (const node of verifiedDagNodes) {
+      if (seenDigests.has(node.prototype_token_digest)) continue;
+      seenDigests.add(node.prototype_token_digest);
+
+      const matchingCaps = (node.payload.att || []).filter(c =>
+        checkResourceScopeMatch(c.with, invocationResource) &&
+        (c.can === "*" || c.can === invocationAction)
+      );
+      let maxCapForToken = null;
+      for (const cap of matchingCaps) {
+        const pol = extractCapabilitySpendPolicy(cap.nb || {});
+        if (!pol.invalid && pol.constrained && pol.spendAsset === spendAsset) {
+          if (maxCapForToken === null || pol.maxAmount > maxCapForToken) {
+            maxCapForToken = pol.maxAmount;
+          }
+        }
+      }
+      const key = `${node.prototype_token_digest}:${spendAsset}`;
+      const prev = this.cumulativeSpend.get(key) ?? 0n;
+      const next = prev + spendAmountBig;
+      if (maxCapForToken !== null && next > maxCapForToken) {
+        return {
+          ok: false,
+          reason: "cumulative_budget_cap_exceeded",
+          tokenDigest: node.prototype_token_digest,
+          spendAsset,
+          attemptedCumulativeSpend: next.toString(),
+          maxAllowedSpend: maxCapForToken.toString()
+        };
+      }
+      updates.push([key, next]);
+    }
+
+    this.usedNonces.add(nonceKey);
+    this.usedDigests.add(eip712DigestHex);
+    for (const [k, v] of updates) {
+      this.cumulativeSpend.set(k, v);
+    }
+    return { ok: true };
+  }
+
+  verifyAndCommit(args) {
+    return verifyUcanExecutionReceipt({ ...args, budgetLedger: this });
+  }
+}
+
 export function verifyUcanExecutionReceipt({
   receipt,
   trustedRootDid,
   trustedRootPubX = null,
   trustedWebAuthnPublicKeyJwk = null,
-  evalUnixSeconds = 1795723200
+  expectedRpId = "sacp.freelifeai.local",
+  expectedOrigin = "https://sacp.freelifeai.local",
+  evalUnixSeconds = Math.floor(Date.now() / 1000),
+  budgetLedger = null
 }) {
   try {
     if (!receipt || !receipt.invocation || !receipt.eip712) {
       return { valid: false, decision: "DENY", reason: "malformed_receipt" };
     }
+    if (!trustedRootDid || typeof trustedRootDid !== "string") {
+      return { valid: false, decision: "UNTRUSTED", reason: "missing_trusted_root_did" };
+    }
+    if (!Number.isSafeInteger(evalUnixSeconds) || evalUnixSeconds < 0) {
+      return { valid: false, decision: "DENY", reason: "invalid_eval_unix_seconds" };
+    }
+
+    const trustedDidDecoded = decodeDidKeyEd25519(trustedRootDid);
+    if (trustedRootPubX && trustedDidDecoded.publicKeyX !== trustedRootPubX) {
+      return { valid: false, decision: "DENY", reason: "trusted_root_did_pubkey_mismatch" };
+    }
 
     const leaf = parseAndVerifySingleUcanJwt(receipt.ucan_token);
+    if (receipt.prototype_token_digest !== undefined && receipt.prototype_token_digest !== leaf.prototype_token_digest) {
+      return { valid: false, decision: "DENY", reason: "prototype_token_digest_mismatch" };
+    }
 
-    // 1. Verify executor DID matches leaf UCAN audience AND derive executor pubkey directly from `leaf.payload.aud`!
+    // 1. Verify executor DID matches leaf UCAN audience and derive executor pubkey from `did:key`
     if (leaf.payload.aud !== receipt.executor_did) {
       return { valid: false, decision: "DENY", reason: "executor_not_ucan_audience" };
     }
@@ -556,63 +1187,108 @@ export function verifyUcanExecutionReceipt({
       return { valid: false, decision: "DENY", reason: "executor_did_key_pub_x_mismatch" };
     }
 
-    // 2. Expiry & not-before check on leaf
-    if (!Number.isFinite(leaf.payload.exp) || evalUnixSeconds > leaf.payload.exp) {
-      return { valid: false, decision: "DENY", reason: "expired_ucan_capability" };
-    }
-    if (leaf.payload.nbf !== undefined && (!Number.isFinite(leaf.payload.nbf) || evalUnixSeconds < leaf.payload.nbf)) {
-      return { valid: false, decision: "DENY", reason: "premature_ucan_nbf" };
-    }
+    // 2. Recursive Proof DAG Verification (`prf` walked in full with cycle guard and depth/node bounds)
+    const visitedNodes = [];
+    const rootNodes = [];
+    let totalProofVisits = 0;
 
-    // 3. Walk parent proof chain (`prf`) up to trusted root DID and enforce strict attenuation
-    let current = leaf;
-    let chainDepth = 0;
-    while (current.payload.prf && current.payload.prf.length > 0) {
-      chainDepth++;
-      if (chainDepth > 16) {
-        return { valid: false, decision: "DENY", reason: "ucan_proof_chain_depth_exceeded" };
+    function walkProofDag(node, ancestorPathSet, depth) {
+      totalProofVisits++;
+      if (depth > 16) {
+        return { ok: false, reason: "ucan_proof_dag_depth_exceeded" };
       }
-      const parent = parseAndVerifySingleUcanJwt(current.payload.prf[0]);
-      if (parent.payload.aud !== current.payload.iss) {
-        return { valid: false, decision: "DENY", reason: "broken_ucan_delegation_audience_link" };
+      if (totalProofVisits > 64) {
+        return { ok: false, reason: "ucan_proof_dag_size_exceeded" };
       }
-      if (!Number.isFinite(parent.payload.exp) || evalUnixSeconds > parent.payload.exp || current.payload.exp > parent.payload.exp) {
-        return { valid: false, decision: "DENY", reason: "ucan_expiry_attenuation_violation" };
+      if (ancestorPathSet.has(node.prototype_token_digest)) {
+        return { ok: false, reason: "ucan_proof_dag_cycle_detected" };
       }
-      if (parent.payload.nbf !== undefined && (!Number.isFinite(parent.payload.nbf) || evalUnixSeconds < parent.payload.nbf)) {
-        return { valid: false, decision: "DENY", reason: "parent_ucan_nbf_violation" };
+
+      if (!Number.isSafeInteger(node.payload.exp) || evalUnixSeconds >= node.payload.exp) {
+        return { ok: false, reason: depth === 0 ? "expired_ucan_capability" : "ucan_expiry_attenuation_violation" };
       }
-      if (!Array.isArray(current.payload.att) || current.payload.att.length === 0) {
-        return { valid: false, decision: "DENY", reason: "empty_child_capabilities" };
+      if (node.payload.nbf !== undefined && (!Number.isSafeInteger(node.payload.nbf) || evalUnixSeconds < node.payload.nbf)) {
+        return { ok: false, reason: depth === 0 ? "premature_ucan_nbf" : "parent_ucan_nbf_violation" };
       }
-      for (const cCap of current.payload.att) {
-        const pMatch = (parent.payload.att || []).find(pCap => checkCapabilityAttenuation(pCap, cCap).ok);
-        if (!pMatch) {
-          const diag = parent.payload.att?.[0]
-            ? checkCapabilityAttenuation(parent.payload.att[0], cCap).reason
+      if (!Array.isArray(node.payload.att) || node.payload.att.length === 0) {
+        return { ok: false, reason: "empty_ucan_capabilities" };
+      }
+
+      visitedNodes.push(node);
+      const prfList = Array.isArray(node.payload.prf) ? node.payload.prf : [];
+
+      if (prfList.length === 0) {
+        if (node.payload.iss !== trustedRootDid || node.issPublicKeyX !== trustedDidDecoded.publicKeyX) {
+          return { ok: false, reason: "untrusted_ucan_root_authority" };
+        }
+        rootNodes.push(node);
+        return { ok: true };
+      }
+
+      const nextAncestors = new Set(ancestorPathSet);
+      nextAncestors.add(node.prototype_token_digest);
+
+      const verifiedParents = [];
+      for (const rawParentToken of prfList) {
+        const parent = parseAndVerifySingleUcanJwt(rawParentToken);
+        if (parent.payload.aud !== node.payload.iss) {
+          return { ok: false, reason: "broken_ucan_delegation_audience_link" };
+        }
+        if (!Number.isSafeInteger(parent.payload.exp) || node.payload.exp > parent.payload.exp || evalUnixSeconds >= parent.payload.exp) {
+          return { ok: false, reason: "ucan_expiry_attenuation_violation" };
+        }
+        const sub = walkProofDag(parent, nextAncestors, depth + 1);
+        if (!sub.ok) return sub;
+        verifiedParents.push(parent);
+      }
+
+      // Every capability on `node` must be attenuated from at least one verified parent in `prf`
+      for (const cCap of node.payload.att) {
+        const matched = verifiedParents.some(par =>
+          (par.payload.att || []).some(pCap => checkCapabilityAttenuation(pCap, cCap).ok)
+        );
+        if (!matched) {
+          const firstParentCap = verifiedParents[0]?.payload?.att?.[0];
+          const diag = firstParentCap
+            ? checkCapabilityAttenuation(firstParentCap, cCap).reason
             : "missing_parent_capability";
-          return { valid: false, decision: "DENY", reason: diag };
+          return { ok: false, reason: diag };
         }
       }
-      current = parent;
+
+      return { ok: true };
     }
 
-    // `current` is now the root UCAN
-    if (trustedRootDid) {
-      const trustedDidDecoded = decodeDidKeyEd25519(trustedRootDid);
-      if (trustedRootPubX && trustedDidDecoded.publicKeyX !== trustedRootPubX) {
-        return { valid: false, decision: "DENY", reason: "trusted_root_did_pubkey_mismatch" };
-      }
-      if (current.payload.iss !== trustedRootDid || current.issPublicKeyX !== trustedDidDecoded.publicKeyX) {
-        return { valid: false, decision: "DENY", reason: "untrusted_ucan_root_authority" };
-      }
+    const dagRes = walkProofDag(leaf, new Set(), 0);
+    if (!dagRes.ok) {
+      return { valid: false, decision: "DENY", reason: dagRes.reason };
     }
 
-    // 4. Validate invocation spend bounds and match across ALL capabilities in `leaf.payload.att`
+    // 3. Validate invocation nonce, spend asset, spend bounds, and leaf capability caveats
     const inv = receipt.invocation;
+    if (typeof inv.nonce !== "string" || inv.nonce.length === 0) {
+      return { valid: false, decision: "DENY", reason: "missing_or_invalid_invocation_nonce" };
+    }
+    const spendAsset = inv.spend_asset || "attoFIL";
+    if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
+      return { valid: false, decision: "DENY", reason: "unsupported_spend_asset" };
+    }
+    if (
+      spendAsset === "attoFIL" &&
+      inv.spend_amount !== undefined &&
+      inv.spend_atto_fil !== undefined &&
+      String(inv.spend_amount) !== String(inv.spend_atto_fil)
+    ) {
+      return { valid: false, decision: "DENY", reason: "conflicting_spend_amount_fields" };
+    }
+
+    const rawSpendStr = inv.spend_amount !== undefined ? inv.spend_amount : inv.spend_atto_fil;
     let spendBig;
     try {
-      spendBig = BigInt(inv.spend_atto_fil);
+      if (rawSpendStr === undefined || rawSpendStr === null || typeof rawSpendStr === "boolean") {
+        return { valid: false, decision: "DENY", reason: "invalid_spend_integer" };
+      }
+      spendBig = BigInt(rawSpendStr);
     } catch {
       return { valid: false, decision: "DENY", reason: "invalid_spend_integer" };
     }
@@ -635,12 +1311,18 @@ export function verifyUcanExecutionReceipt({
         caveatFailureReason = "unauthorized_tool_invocation";
         return false;
       }
-      if (cap.nb?.maxSpendAttoFil !== undefined) {
-        const capMax = BigInt(cap.nb.maxSpendAttoFil);
-        if (spendBig > capMax) {
-          caveatFailureReason = "unauthorized_spend_escalation";
-          return false;
-        }
+      const capSpend = extractCapabilitySpendPolicy(cap.nb || {});
+      if (capSpend.invalid) {
+        caveatFailureReason = capSpend.reason;
+        return false;
+      }
+      if (capSpend.spendAsset && capSpend.spendAsset !== spendAsset) {
+        caveatFailureReason = "spend_asset_mismatch";
+        return false;
+      }
+      if (capSpend.constrained && spendBig > capSpend.maxAmount) {
+        caveatFailureReason = "unauthorized_spend_escalation";
+        return false;
       }
       return true;
     });
@@ -649,13 +1331,15 @@ export function verifyUcanExecutionReceipt({
       return { valid: false, decision: "DENY", reason: caveatFailureReason };
     }
 
-    // 5. Recompute EIP-712 digest (binding BOTH input_sha256 and output_sha256) & verify signatures
+    // 4. Recompute EIP-712 digest (binding prototype_token_digest, nonce, spend_asset, spend_amount, input & output)
     const recomputedEip712 = computeEip712InvocationDigest({
-      ucanCid: leaf.cid,
+      tokenDigest: leaf.prototype_token_digest,
+      nonce: inv.nonce,
       resource: inv.resource,
       action: inv.action,
       toolName: inv.tool_name,
-      spendAttoFil: spendBig,
+      spendAsset,
+      spendAmount: spendBig,
       inputSha256Hex: inv.input_sha256,
       outputSha256Hex: inv.output_sha256,
       expiresAtUnix: leaf.payload.exp
@@ -665,10 +1349,58 @@ export function verifyUcanExecutionReceipt({
       return { valid: false, decision: "DENY", reason: "tampered_receipt_eip712_digest_mismatch" };
     }
 
+    // 5. Extract root-signed WebAuthn policy across all roots in the proof DAG BEFORE allowing stripped passkeys!
+    const rootWebAuthnShas = new Set();
+    let rootRequiresWebAuthn = false;
+    for (const rNode of rootNodes) {
+      if (Array.isArray(rNode.payload.fct)) {
+        for (const f of rNode.payload.fct) {
+          if (f && typeof f === "object") {
+            if (typeof f.webauthn_jwk_sha256 === "string" && f.webauthn_jwk_sha256.length > 0) {
+              rootWebAuthnShas.add(f.webauthn_jwk_sha256);
+              if (f.require_webauthn !== false) rootRequiresWebAuthn = true;
+            }
+            if (f.require_webauthn === true) {
+              rootRequiresWebAuthn = true;
+            }
+          }
+        }
+      }
+    }
+    if (rootWebAuthnShas.size > 1) {
+      return { valid: false, decision: "DENY", reason: "conflicting_pinned_webauthn_keys" };
+    }
+    const rootPinnedWebAuthnSha = rootWebAuthnShas.size === 1 ? [...rootWebAuthnShas][0] : null;
+    const callerPinnedWebAuthnSha = trustedWebAuthnPublicKeyJwk
+      ? computeWebAuthnJwkSha256(trustedWebAuthnPublicKeyJwk)
+      : null;
+    if (rootPinnedWebAuthnSha && callerPinnedWebAuthnSha && rootPinnedWebAuthnSha !== callerPinnedWebAuthnSha) {
+      return { valid: false, decision: "DENY", reason: "conflicting_pinned_webauthn_keys" };
+    }
+    const expectedWebAuthnSha = callerPinnedWebAuthnSha || rootPinnedWebAuthnSha;
+    const webauthnRequired = Boolean(expectedWebAuthnSha || rootRequiresWebAuthn);
+
+    if (webauthnRequired && !receipt.webauthn_p256_assertion) {
+      return { valid: false, decision: "DENY", reason: "missing_required_webauthn_assertion" };
+    }
+
+    // 6. Verify executor Ed25519 signature over canonical preimage binding `webauthn_assertion_sha256`
+    const actualWebAuthnAssertionSha = computeWebAuthnAssertionSha256(receipt.webauthn_p256_assertion);
+    if (
+      receipt.webauthn_assertion_sha256 !== undefined &&
+      receipt.webauthn_assertion_sha256 !== actualWebAuthnAssertionSha
+    ) {
+      return { valid: false, decision: "DENY", reason: "tampered_webauthn_assertion_digest_binding" };
+    }
+
+    const edPreimage = buildReceiptEd25519SigningPreimage(
+      recomputedEip712.eip712DigestHex,
+      actualWebAuthnAssertionSha
+    );
     const execPubKey = importEd25519PublicKeyFromX(execDid.publicKeyX);
     const edOk = verify(
       null,
-      Buffer.from(recomputedEip712.eip712DigestBytes),
+      Buffer.from(edPreimage),
       execPubKey,
       Buffer.from(receipt.ed25519_eip712_sig_b64u, "base64url")
     );
@@ -676,54 +1408,76 @@ export function verifyUcanExecutionReceipt({
       return { valid: false, decision: "DENY", reason: "tampered_receipt_ed25519_sig_invalid" };
     }
 
-    // 6. Verify pinned / root-UCAN-bound WebAuthn P-256 hardware assertion
-    const rootPinnedWebAuthnSha = Array.isArray(current.payload.fct)
-      ? current.payload.fct.find(f => f && typeof f.webauthn_jwk_sha256 === "string")?.webauthn_jwk_sha256 || null
-      : null;
-    const callerPinnedWebAuthnSha = trustedWebAuthnPublicKeyJwk
-      ? computeWebAuthnJwkSha256(trustedWebAuthnPublicKeyJwk)
-      : null;
-    const expectedWebAuthnSha = callerPinnedWebAuthnSha || rootPinnedWebAuthnSha;
-
+    // 7. Verify WebAuthn P-256 assertion when present (mandatory if `webauthnRequired`)
+    let webauthnVerified = false;
     if (receipt.webauthn_p256_assertion) {
       if (!expectedWebAuthnSha) {
         return { valid: false, decision: "DENY", reason: "unpinned_webauthn_assertion_rejected" };
       }
-      if (rootPinnedWebAuthnSha && callerPinnedWebAuthnSha && rootPinnedWebAuthnSha !== callerPinnedWebAuthnSha) {
-        return { valid: false, decision: "DENY", reason: "conflicting_pinned_webauthn_keys" };
-      }
       const wa = verifyWebAuthnAssertion({
         assertion: receipt.webauthn_p256_assertion,
         expectedChallengeBytes: recomputedEip712.eip712DigestBytes,
+        expectedRpId,
+        expectedOrigin,
         expectedJwkSha256: expectedWebAuthnSha
       });
       if (!wa.valid) {
         return { valid: false, decision: "DENY", reason: `tampered_webauthn_assertion:${wa.reason}` };
+      }
+      webauthnVerified = true;
+    }
+
+    // 8. Enforce stateful replay-nonce & cumulative budget ledger when supplied
+    if (budgetLedger) {
+      const ledgerRes = budgetLedger._checkAndCommitVerifiedInvocation({
+        executorDid: receipt.executor_did,
+        invocationNonce: inv.nonce,
+        eip712DigestHex: recomputedEip712.eip712DigestHex,
+        spendAsset,
+        spendAmountBig: spendBig,
+        verifiedDagNodes: visitedNodes,
+        invocationResource: inv.resource,
+        invocationAction: inv.action
+      });
+      if (!ledgerRes.ok) {
+        return { valid: false, decision: "DENY", reason: ledgerRes.reason };
       }
     }
 
     return {
       valid: true,
       decision: "ALLOW",
-      reason: "ucan_chain_eip712_and_signatures_verified",
-      ucanCid: leaf.cid,
+      reason: webauthnVerified ? "ucan_eip712_and_webauthn_verified" : "ucan_eip712_verified_no_webauthn",
+      tokenFormat: UCAN_PROTOTYPE_TOKEN_FORMAT,
+      prototypeTokenDigest: leaf.prototype_token_digest,
+      spendAsset,
+      spendAmount: spendBig.toString(),
       eip712Digest: recomputedEip712.eip712DigestHex,
-      webauthnVerified: Boolean(receipt.webauthn_p256_assertion)
+      webauthnVerified
     };
   } catch (err) {
     return { valid: false, decision: "DENY", reason: `ucan_verification_failed:${err.message}` };
   }
 }
 
+/**
+ * Generates a 100% deterministic, byte-reproducible 5-vector demo suite using seeded Ed25519/P-256
+ * test identities, RFC 6979 low-S P-256 signatures, and fixed timestamps (`issuedAtUnix = 1795720000`,
+ * `replayEvalUnixSeconds = 1795723200`).
+ */
 export function generateAndWriteUcanTestVectors(outputPath = null) {
-  const rootOwner = generateEd25519Identity("Root Filecoin Operator");
-  const orchestrator = generateEd25519Identity("Orchestrator Agent");
-  const workerAgent = generateEd25519Identity("Edge Worker Agent");
-  const passkeySigner = generateWebAuthnP256Identity("cred-yubikey-bio-01");
+  const rootOwner = generateDeterministicEd25519Identity("filecoin-rfp3-root-owner-v1", "Root Filecoin Operator");
+  const orchestrator = generateDeterministicEd25519Identity("filecoin-rfp3-orchestrator-v1", "Orchestrator Agent");
+  const workerAgent = generateDeterministicEd25519Identity("filecoin-rfp3-worker-v1", "Edge Worker Agent");
+  const passkeySigner = generateDeterministicWebAuthnP256Identity(
+    "synthetic-p256-passkey-01",
+    "filecoin-rfp3-synthetic-p256-passkey-v1"
+  );
 
-  const evalUnix = 1795723200;
+  const issuedAtUnix = 1795720000;
+  const replayEvalUnixSeconds = 1795723200;
 
-  // Root UCAN cryptographically binds `webauthn_jwk_sha256` inside signed `fct` facts!
+  // Root capability token cryptographically binds `webauthn_jwk_sha256` and `require_webauthn: true` inside signed `fct`
   const rootUcan = issueUcanToken({
     issuerSigner: rootOwner,
     audienceDid: orchestrator.keyId,
@@ -732,11 +1486,17 @@ export function generateAndWriteUcanTestVectors(outputPath = null) {
       can: "agent/invoke",
       nb: {
         allowedTools: ["ipfs_pin", "car_verify"],
+        spendAsset: "attoFIL",
         maxSpendAttoFil: "500000000000000000"
       }
     }],
-    facts: [{ webauthn_jwk_sha256: passkeySigner.jwkSha256 }],
-    expiresAtUnix: evalUnix + 86400
+    facts: [{
+      webauthn_jwk_sha256: passkeySigner.jwkSha256,
+      require_webauthn: true
+    }],
+    notBeforeUnix: issuedAtUnix,
+    expiresAtUnix: replayEvalUnixSeconds + 86400,
+    nonce: "ucan-root-nnc-01"
   });
 
   const validChildUcan = issueUcanToken({
@@ -747,19 +1507,24 @@ export function generateAndWriteUcanTestVectors(outputPath = null) {
       can: "agent/invoke",
       nb: {
         allowedTools: ["ipfs_pin"],
+        spendAsset: "attoFIL",
         maxSpendAttoFil: "100000000000000000"
       }
     }],
-    expiresAtUnix: evalUnix + 3600,
+    notBeforeUnix: issuedAtUnix,
+    expiresAtUnix: replayEvalUnixSeconds + 3600,
+    nonce: "ucan-child-nnc-01",
     proofTokens: [rootUcan.token]
   });
 
   const v1Bundle = createUcanExecutionReceipt({
     ucanToken: validChildUcan.token,
     invocation: {
+      nonce: "inv-demo-01",
       resource: "sacp://enclave/storage/shard-01",
       action: "agent/invoke",
       toolName: "ipfs_pin",
+      spendAsset: "attoFIL",
       spendAttoFil: "50000000000000000",
       inputPayload: { carCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi" },
       outputPayload: { dealId: 991042, pinned: true }
@@ -772,57 +1537,89 @@ export function generateAndWriteUcanTestVectors(outputPath = null) {
     issuerSigner: orchestrator,
     audienceDid: workerAgent.keyId,
     capabilities: validChildUcan.payload.att,
-    expiresAtUnix: evalUnix - 60,
+    notBeforeUnix: issuedAtUnix,
+    expiresAtUnix: replayEvalUnixSeconds - 60,
+    nonce: "ucan-child-expired-02",
     proofTokens: [rootUcan.token]
   });
   const v2Bundle = createUcanExecutionReceipt({
     ucanToken: expiredChildUcan.token,
     invocation: {
+      nonce: "inv-demo-02",
       resource: "sacp://enclave/storage/shard-01",
       action: "agent/invoke",
       toolName: "ipfs_pin",
+      spendAsset: "attoFIL",
       spendAttoFil: "10000000000000000",
-      inputPayload: { carCid: "bafyexpired" },
+      inputPayload: { archiveRef: "expired-fixture-02" },
       outputPayload: { pinned: false }
     },
-    executorEd25519Signer: workerAgent
+    executorEd25519Signer: workerAgent,
+    delegatorWebAuthnP256Signer: passkeySigner
   });
 
   const v3Bundle = createUcanExecutionReceipt({
     ucanToken: validChildUcan.token,
     invocation: {
+      nonce: "inv-demo-03",
       resource: "sacp://enclave/storage/shard-01",
       action: "agent/invoke",
       toolName: "shell_exec",
+      spendAsset: "attoFIL",
       spendAttoFil: "10000000000000000",
       inputPayload: { cmd: "cat /etc/passwd" },
       outputPayload: {}
     },
-    executorEd25519Signer: workerAgent
+    executorEd25519Signer: workerAgent,
+    delegatorWebAuthnP256Signer: passkeySigner
   });
 
   const v4Bundle = createUcanExecutionReceipt({
     ucanToken: validChildUcan.token,
     invocation: {
+      nonce: "inv-demo-04",
       resource: "sacp://enclave/storage/shard-01",
       action: "agent/invoke",
       toolName: "ipfs_pin",
+      spendAsset: "attoFIL",
       spendAttoFil: "250000000000000000",
-      inputPayload: { carCid: "bafyoverspend" },
+      inputPayload: { archiveRef: "overspend-fixture-04" },
       outputPayload: {}
     },
-    executorEd25519Signer: workerAgent
+    executorEd25519Signer: workerAgent,
+    delegatorWebAuthnP256Signer: passkeySigner
   });
 
   const tamperedReceipt = structuredClone(v1Bundle.receipt);
   tamperedReceipt.invocation.output_sha256 = sha256Hex("forged_output_result");
 
   const rawVectors = [
-    { id: "01_valid_delegated_chain_ed25519_and_webauthn_p256", expectedDecision: "ALLOW", receipt: v1Bundle.receipt, jumbfHex: Buffer.from(v1Bundle.jumbfBytes).toString("hex") },
-    { id: "02_expired_capability_rejected", expectedDecision: "DENY", receipt: v2Bundle.receipt },
-    { id: "03_unauthorized_tool_escalation_rejected", expectedDecision: "DENY", receipt: v3Bundle.receipt },
-    { id: "04_unauthorized_spend_escalation_rejected", expectedDecision: "DENY", receipt: v4Bundle.receipt },
-    { id: "05_tampered_execution_receipt_rejected", expectedDecision: "DENY", receipt: tamperedReceipt }
+    {
+      id: "01_valid_delegated_chain_ed25519_and_webauthn_p256",
+      expectedDecision: "ALLOW",
+      receipt: v1Bundle.receipt,
+      jumbfHex: Buffer.from(v1Bundle.jumbfBytes).toString("hex")
+    },
+    {
+      id: "02_expired_capability_rejected",
+      expectedDecision: "DENY",
+      receipt: v2Bundle.receipt
+    },
+    {
+      id: "03_unauthorized_tool_escalation_rejected",
+      expectedDecision: "DENY",
+      receipt: v3Bundle.receipt
+    },
+    {
+      id: "04_unauthorized_spend_escalation_rejected",
+      expectedDecision: "DENY",
+      receipt: v4Bundle.receipt
+    },
+    {
+      id: "05_tampered_execution_receipt_rejected",
+      expectedDecision: "DENY",
+      receipt: tamperedReceipt
+    }
   ];
 
   const verifiedVectors = rawVectors.map(v => {
@@ -831,7 +1628,7 @@ export function generateAndWriteUcanTestVectors(outputPath = null) {
       trustedRootDid: rootOwner.keyId,
       trustedRootPubX: rootOwner.publicKeyX,
       trustedWebAuthnPublicKeyJwk: passkeySigner.publicKeyJwk,
-      evalUnixSeconds: evalUnix
+      evalUnixSeconds: replayEvalUnixSeconds
     });
     return {
       id: v.id,
@@ -839,6 +1636,7 @@ export function generateAndWriteUcanTestVectors(outputPath = null) {
       actualDecision: res.decision,
       passed: res.decision === v.expectedDecision,
       verificationReason: res.reason,
+      prototypeTokenDigest: v.receipt.prototype_token_digest,
       eip712Digest: v.receipt.eip712.digest,
       jumbfSha256: v.jumbfHex ? sha256Hex(Buffer.from(v.jumbfHex, "hex")) : null,
       receipt: v.receipt
@@ -846,16 +1644,21 @@ export function generateAndWriteUcanTestVectors(outputPath = null) {
   });
 
   const suite = {
-    schema: "freelife.sacp.filecoin_propgf_rfp3.test_vectors.v1",
+    schema: "freelife.sacp.ucan_eip712_prototype.test_vectors.v2",
+    protocolVersion: "0.1.1",
+    tokenFormat: UCAN_PROTOTYPE_TOKEN_FORMAT,
+    authenticatorFixtureType: "software_synthesized_webauthn_p256_test_assertion",
     license: "Apache-2.0",
-    generatedAtUtc: new Date().toISOString(),
+    deterministicSeedRevision: "sacp-v0.1.1-rfc6979-seeded",
+    issuedAtUnix,
+    replayEvalUnixSeconds,
+    evalUnixSeconds: replayEvalUnixSeconds,
     trustedRootAuthority: {
       did: rootOwner.keyId,
       publicKeyX: rootOwner.publicKeyX,
       trustedWebAuthnPublicKeyJwk: passkeySigner.publicKeyJwk,
       trustedWebAuthnJwkSha256: passkeySigner.jwkSha256
     },
-    evalUnixSeconds: evalUnix,
     allPassed: verifiedVectors.every(v => v.passed),
     vectors: verifiedVectors
   };

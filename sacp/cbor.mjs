@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// Sovereign Agent Capsule Protocol (SACP) — Deterministic RFC 8949 Canonical CBOR
-// Hardened against prototype pollution, pre-allocation DoS, duplicate keys, and non-shortest floats.
+// Sovereign Agent Capsule Protocol (SACP) - Dual Deterministic CBOR Codec Module
+// 1. SACP/COSE Profile: RFC 8949 Section 4.2.1 Core Deterministic CBOR (shortest-width floats,
+//    bytewise lexicographic encoded-key sorting across major types, COSE integer map labels).
+// 2. IPLD Profile: Strict IPLD DAG-CBOR (64-bit float64 only, string-only map keys sorted by
+//    UTF-8 byte length ascending then bytewise lexicographic, binary CID tag 42 with 0x00 prefix,
+//    and strict TypeError rejection of NaN, Infinity, undefined, non-string keys, and tags != 42).
 
 import { createHash } from "node:crypto";
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
+
+export const DAG_CBOR_CID_TAG = 42;
 
 export function compareBytesLexicographic(a, b) {
   const len = Math.min(a.length, b.length);
@@ -13,6 +19,59 @@ export function compareBytesLexicographic(a, b) {
     if (a[i] !== b[i]) return a[i] - b[i];
   }
   return a.length - b.length;
+}
+
+/**
+ * IPLD DAG-CBOR canonical map key comparator over raw UTF-8 key bytes.
+ *
+ * Difference vs RFC 8949 Core Deterministic Encoding:
+ * - IPLD DAG-CBOR restricts map keys exclusively to UTF-8 text strings (major type 3) and sorts
+ *   keys by UTF-8 byte length ascending first, then unsigned bytewise lexicographic order
+ *   (e.g., "b" [len 1] sorts before "aa" [len 2], unlike raw UTF-8 string comparison).
+ * - RFC 8949 Section 4.2.1 permits arbitrary CBOR key types (such as RFC 9052 COSE integer header
+ *   labels 1, 3, 4) and sorts by the bytewise lexicographic order of the complete CBOR-encoded key
+ *   bytes (major/length header + payload). Note that for major-3 strings alone, CBOR definite
+ *   length headers are monotonic in byte length, so both orderings agree on string-only maps.
+ */
+export function compareDagCborMapKeys(utf8A, utf8B) {
+  if (utf8A.length !== utf8B.length) {
+    return utf8A.length - utf8B.length;
+  }
+  return compareBytesLexicographic(utf8A, utf8B);
+}
+
+/**
+ * Binary IPLD CID wrapper for strict DAG-CBOR Tag 42 encoding and decoding.
+ * Holds raw binary CID bytes (e.g., CIDv1 `[0x01, codec, multihash...]`) without the wire `0x00`
+ * historical binary multibase prefix; `encodeDagCbor` prepends `0x00` on the wire and
+ * `decodeDagCbor` validates and strips it.
+ */
+export class DagCborCid {
+  constructor(cidBytes) {
+    if (!(cidBytes instanceof Uint8Array)) {
+      throw new TypeError("DagCborCid requires a Uint8Array of binary CID bytes");
+    }
+    if (cidBytes.byteLength === 0) {
+      throw new TypeError("DagCborCid bytes must not be empty");
+    }
+    if (cidBytes[0] === 0x00) {
+      throw new TypeError("DagCborCid expects raw binary CID bytes without leading 0x00 multibase prefix");
+    }
+    this.bytes = new Uint8Array(cidBytes);
+    Object.freeze(this);
+  }
+
+  toHex() {
+    return Buffer.from(this.bytes).toString("hex");
+  }
+
+  equals(other) {
+    return (
+      other instanceof DagCborCid &&
+      this.bytes.byteLength === other.bytes.byteLength &&
+      compareBytesLexicographic(this.bytes, other.bytes) === 0
+    );
+  }
 }
 
 function encodeTypeAndLength(major, lengthBigOrNum) {
@@ -89,7 +148,7 @@ function numberToFloat16IfLossless(val) {
 
 export function float64ToCanonicalFloatBytes(val) {
   if (Number.isNaN(val)) {
-    // RFC 8949 §4.2.1 canonical NaN = 0xf97e00
+    // RFC 8949 Section 4.2.1 canonical NaN = 0xf97e00
     return new Uint8Array([0xf9, 0x7e, 0x00]);
   }
   if (val === Infinity) {
@@ -132,6 +191,9 @@ function concatChunks(chunks) {
   return out;
 }
 
+// ============================================================================
+// Profile 1: RFC 8949 Core Deterministic CBOR (SACP / COSE_Sign1)
+// ============================================================================
 function encodeItem(value, chunks) {
   if (value === null) {
     chunks.push(new Uint8Array([0xf6]));
@@ -425,4 +487,359 @@ export function decodeCbor(inputBytes, options = {}) {
 export function cborSha256Hex(value) {
   const encoded = encodeCanonicalCbor(value);
   return createHash("sha256").update(encoded).digest("hex");
+}
+
+// ============================================================================
+// Profile 2: Strict IPLD DAG-CBOR Codec (Tag 42 CIDs, Float64 Only, Strict Reject)
+// ============================================================================
+function encodeDagFloat64Bytes(val) {
+  const out64 = new Uint8Array(9);
+  out64[0] = 0xfb;
+  new DataView(out64.buffer).setFloat64(1, val, false);
+  return out64;
+}
+
+function encodeDagItem(value, chunks) {
+  if (value === null) {
+    chunks.push(new Uint8Array([0xf6]));
+    return;
+  }
+  if (value === undefined) {
+    throw new TypeError("DAG-CBOR forbids undefined");
+  }
+  if (typeof value === "boolean") {
+    chunks.push(new Uint8Array([value ? 0xf5 : 0xf4]));
+    return;
+  }
+  if (typeof value === "bigint") {
+    if (value >= 0n) {
+      if (value > 0xffffffffffffffffn) {
+        throw new TypeError(`DAG-CBOR unsigned integer overflow: ${value.toString()}`);
+      }
+      chunks.push(encodeTypeAndLength(0, value));
+    } else {
+      const negArg = -1n - value;
+      if (negArg > 0xffffffffffffffffn) {
+        throw new TypeError(`DAG-CBOR negative integer overflow: ${value.toString()}`);
+      }
+      chunks.push(encodeTypeAndLength(1, negArg));
+    }
+    return;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new TypeError(`DAG-CBOR forbids non-finite number: ${String(value)}`);
+    }
+    if (Number.isSafeInteger(value) && !Object.is(value, -0)) {
+      if (value >= 0) {
+        chunks.push(encodeTypeAndLength(0, value));
+      } else {
+        chunks.push(encodeTypeAndLength(1, -1 - value));
+      }
+    } else {
+      // IPLD DAG-CBOR mandates 64-bit IEEE 754 float64 (0xfb) for all floating-point numbers.
+      chunks.push(encodeDagFloat64Bytes(value));
+    }
+    return;
+  }
+  if (typeof value === "string") {
+    const utf8 = textEncoder.encode(value);
+    chunks.push(encodeTypeAndLength(3, utf8.length));
+    chunks.push(utf8);
+    return;
+  }
+  if (value instanceof DagCborCid) {
+    const cidWireLen = 1 + value.bytes.byteLength;
+    chunks.push(new Uint8Array([0xd8, DAG_CBOR_CID_TAG])); // Tag 42
+    chunks.push(encodeTypeAndLength(2, cidWireLen));
+    chunks.push(new Uint8Array([0x00])); // IPLD binary multibase prefix
+    chunks.push(value.bytes);
+    return;
+  }
+  if (value instanceof Uint8Array) {
+    const raw = new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    chunks.push(encodeTypeAndLength(2, raw.length));
+    chunks.push(raw);
+    return;
+  }
+  if (Array.isArray(value)) {
+    chunks.push(encodeTypeAndLength(4, value.length));
+    for (let i = 0; i < value.length; i++) {
+      if (!(i in value) || value[i] === undefined) {
+        throw new TypeError(`DAG-CBOR forbids undefined or sparse array element at index ${i}`);
+      }
+      encodeDagItem(value[i], chunks);
+    }
+    return;
+  }
+  if (value instanceof Map) {
+    const entries = [];
+    for (const [k, v] of value.entries()) {
+      if (typeof k !== "string") {
+        throw new TypeError(`DAG-CBOR map keys must be strings (got ${typeof k})`);
+      }
+      if (v === undefined) {
+        throw new TypeError(`DAG-CBOR forbids undefined value for map key '${k}'`);
+      }
+      const keyUtf8 = textEncoder.encode(k);
+      const valBytes = encodeDagCbor(v);
+      entries.push({ keyUtf8, valBytes });
+    }
+    entries.sort((a, b) => compareDagCborMapKeys(a.keyUtf8, b.keyUtf8));
+    for (let i = 1; i < entries.length; i++) {
+      if (compareDagCborMapKeys(entries[i - 1].keyUtf8, entries[i].keyUtf8) === 0) {
+        throw new TypeError("Duplicate DAG-CBOR map key");
+      }
+    }
+    chunks.push(encodeTypeAndLength(5, entries.length));
+    for (const entry of entries) {
+      chunks.push(encodeTypeAndLength(3, entry.keyUtf8.length));
+      chunks.push(entry.keyUtf8);
+      chunks.push(entry.valBytes);
+    }
+    return;
+  }
+  if (typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      if ("$cborTag" in value) {
+        throw new TypeError(`DAG-CBOR forbids arbitrary CBOR tags (${String(value.$cborTag)}); use DagCborCid for tag 42`);
+      }
+      throw new TypeError(`Unsupported non-plain object in DAG-CBOR: ${proto?.constructor?.name || "Object"}`);
+    }
+    if (Object.hasOwn(value, "$cborTag")) {
+      throw new TypeError(`DAG-CBOR forbids arbitrary CBOR tags (${String(value.$cborTag)}); use DagCborCid for tag 42`);
+    }
+    if (Object.getOwnPropertySymbols(value).length > 0) {
+      throw new TypeError("DAG-CBOR forbids Symbol object keys");
+    }
+    const keys = Object.keys(value);
+    const entries = [];
+    for (const k of keys) {
+      const v = value[k];
+      if (v === undefined) {
+        throw new TypeError(`DAG-CBOR forbids undefined value for object key '${k}'`);
+      }
+      const keyUtf8 = textEncoder.encode(k);
+      const valBytes = encodeDagCbor(v);
+      entries.push({ keyUtf8, valBytes });
+    }
+    entries.sort((a, b) => compareDagCborMapKeys(a.keyUtf8, b.keyUtf8));
+    chunks.push(encodeTypeAndLength(5, entries.length));
+    for (const entry of entries) {
+      chunks.push(encodeTypeAndLength(3, entry.keyUtf8.length));
+      chunks.push(entry.keyUtf8);
+      chunks.push(entry.valBytes);
+    }
+    return;
+  }
+  throw new TypeError(`Unsupported DAG-CBOR type: ${typeof value}`);
+}
+
+export function encodeDagCbor(value) {
+  const chunks = [];
+  encodeDagItem(value, chunks);
+  return concatChunks(chunks);
+}
+
+export function decodeDagCbor(inputBytes) {
+  if (!(inputBytes instanceof Uint8Array) && !ArrayBuffer.isView(inputBytes)) {
+    throw new TypeError("decodeDagCbor requires a Uint8Array or ArrayBufferView");
+  }
+  const bytes = new Uint8Array(inputBytes.buffer, inputBytes.byteOffset, inputBytes.byteLength);
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let offset = 0;
+
+  function ensureAvailable(n) {
+    if (n < 0 || offset + n > bytes.length) {
+      throw new TypeError(`Truncated DAG-CBOR input at offset ${offset} (needed ${n} bytes)`);
+    }
+  }
+
+  function readArgument(ai) {
+    if (ai < 24) return BigInt(ai);
+    if (ai === 24) {
+      ensureAvailable(1);
+      const v = bytes[offset++];
+      if (v < 24) throw new TypeError("Non-canonical 1-byte integer/length in DAG-CBOR");
+      return BigInt(v);
+    }
+    if (ai === 25) {
+      ensureAvailable(2);
+      const v = dv.getUint16(offset, false);
+      offset += 2;
+      if (v <= 0xff) throw new TypeError("Non-canonical 2-byte integer/length in DAG-CBOR");
+      return BigInt(v);
+    }
+    if (ai === 26) {
+      ensureAvailable(4);
+      const v = dv.getUint32(offset, false);
+      offset += 4;
+      if (v <= 0xffff) throw new TypeError("Non-canonical 4-byte integer/length in DAG-CBOR");
+      return BigInt(v);
+    }
+    if (ai === 27) {
+      ensureAvailable(8);
+      const v = dv.getBigUint64(offset, false);
+      offset += 8;
+      if (v <= 0xffffffffn) throw new TypeError("Non-canonical 8-byte integer/length in DAG-CBOR");
+      return v;
+    }
+    if (ai === 31) {
+      throw new TypeError("Indefinite-length items are forbidden in strict IPLD DAG-CBOR");
+    }
+    throw new TypeError(`Invalid CBOR additional info ${ai} in DAG-CBOR`);
+  }
+
+  function decodeNext() {
+    ensureAvailable(1);
+    const initial = bytes[offset++];
+    const major = initial >>> 5;
+    const ai = initial & 0x1f;
+
+    if (major === 0) {
+      const u = readArgument(ai);
+      return u <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(u) : u;
+    }
+    if (major === 1) {
+      const u = readArgument(ai);
+      const neg = -1n - u;
+      return neg >= BigInt(Number.MIN_SAFE_INTEGER) ? Number(neg) : neg;
+    }
+    if (major === 2) {
+      const lenBig = readArgument(ai);
+      if (lenBig > BigInt(bytes.length - offset)) {
+        throw new TypeError("DAG-CBOR byte string length exceeds remaining input buffer");
+      }
+      const len = Number(lenBig);
+      const slice = bytes.slice(offset, offset + len);
+      offset += len;
+      return slice;
+    }
+    if (major === 3) {
+      const lenBig = readArgument(ai);
+      if (lenBig > BigInt(bytes.length - offset)) {
+        throw new TypeError("DAG-CBOR text string length exceeds remaining input buffer");
+      }
+      const len = Number(lenBig);
+      const slice = bytes.subarray(offset, offset + len);
+      offset += len;
+      try {
+        return textDecoder.decode(slice);
+      } catch {
+        throw new TypeError("Invalid UTF-8 sequence in DAG-CBOR text string");
+      }
+    }
+    if (major === 4) {
+      const countBig = readArgument(ai);
+      if (countBig > BigInt(bytes.length - offset)) {
+        throw new TypeError(`DAG-CBOR array count ${countBig} exceeds remaining ${bytes.length - offset} byte(s)`);
+      }
+      const count = Number(countBig);
+      const arr = new Array(count);
+      for (let i = 0; i < count; i++) {
+        arr[i] = decodeNext();
+      }
+      return arr;
+    }
+    if (major === 5) {
+      const countBig = readArgument(ai);
+      if (countBig > BigInt(Math.floor((bytes.length - offset) / 2))) {
+        throw new TypeError(`DAG-CBOR map count ${countBig} exceeds remaining ${bytes.length - offset} byte(s)`);
+      }
+      const count = Number(countBig);
+      const obj = {};
+      let prevKeyUtf8 = null;
+      for (let i = 0; i < count; i++) {
+        ensureAvailable(1);
+        const keyInitial = bytes[offset];
+        const keyMajor = keyInitial >>> 5;
+        if (keyMajor !== 3) {
+          throw new TypeError(`DAG-CBOR map keys must be UTF-8 strings (got major type ${keyMajor})`);
+        }
+        offset++; // consume keyInitial
+        const keyLenBig = readArgument(keyInitial & 0x1f);
+        if (keyLenBig > BigInt(bytes.length - offset)) {
+          throw new TypeError("DAG-CBOR map key length exceeds remaining buffer");
+        }
+        const keyLen = Number(keyLenBig);
+        const keyUtf8 = bytes.subarray(offset, offset + keyLen);
+        offset += keyLen;
+        if (prevKeyUtf8 !== null && compareDagCborMapKeys(prevKeyUtf8, keyUtf8) >= 0) {
+          throw new TypeError("Non-canonical or duplicate DAG-CBOR map key order");
+        }
+        prevKeyUtf8 = keyUtf8;
+
+        let keyStr;
+        try {
+          keyStr = textDecoder.decode(keyUtf8);
+        } catch {
+          throw new TypeError("Invalid UTF-8 in DAG-CBOR map key");
+        }
+        const v = decodeNext();
+        Object.defineProperty(obj, keyStr, {
+          value: v,
+          enumerable: true,
+          writable: true,
+          configurable: true
+        });
+      }
+      return obj;
+    }
+    if (major === 6) {
+      const tagBig = readArgument(ai);
+      if (tagBig !== BigInt(DAG_CBOR_CID_TAG)) {
+        throw new TypeError(`DAG-CBOR forbids CBOR tag ${tagBig.toString()}; only CID tag 42 is permitted`);
+      }
+      ensureAvailable(1);
+      const cidInitial = bytes[offset++];
+      const cidMajor = cidInitial >>> 5;
+      if (cidMajor !== 2) {
+        throw new TypeError("DAG-CBOR tag 42 must wrap a definite-length byte string");
+      }
+      const cidLenBig = readArgument(cidInitial & 0x1f);
+      if (cidLenBig > BigInt(bytes.length - offset)) {
+        throw new TypeError("DAG-CBOR tag 42 byte string exceeds remaining input buffer");
+      }
+      const cidLen = Number(cidLenBig);
+      const cidWire = bytes.subarray(offset, offset + cidLen);
+      offset += cidLen;
+      if (cidWire.length < 2 || cidWire[0] !== 0x00 || cidWire[1] === 0x00) {
+        throw new TypeError("DAG-CBOR tag 42 requires leading 0x00 binary multibase prefix and non-empty CID bytes");
+      }
+      return new DagCborCid(cidWire.slice(1));
+    }
+    if (major === 7) {
+      if (ai === 20) return false;
+      if (ai === 21) return true;
+      if (ai === 22) return null;
+      if (ai === 23) {
+        throw new TypeError("DAG-CBOR forbids undefined simple value (0xf7)");
+      }
+      if (ai === 25 || ai === 26) {
+        throw new TypeError("DAG-CBOR forbids float16 and float32; floats must be 64-bit IEEE 754 float64 (0xfb)");
+      }
+      if (ai === 27) {
+        ensureAvailable(8);
+        const val = dv.getFloat64(offset, false);
+        offset += 8;
+        if (!Number.isFinite(val)) {
+          throw new TypeError("DAG-CBOR forbids NaN and Infinity in float64");
+        }
+        return val;
+      }
+      throw new TypeError(`Unsupported simple/float additional info ${ai} in DAG-CBOR`);
+    }
+    throw new TypeError(`Invalid CBOR major type ${major}`);
+  }
+
+  const value = decodeNext();
+  if (offset !== bytes.length) {
+    throw new TypeError(`Trailing ${bytes.length - offset} byte(s) after root DAG-CBOR item`);
+  }
+  return value;
+}
+
+export function dagCborSha256Hex(value) {
+  return createHash("sha256").update(encodeDagCbor(value)).digest("hex");
 }

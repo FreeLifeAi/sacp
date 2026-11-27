@@ -1,16 +1,18 @@
 {
-  "schema": "freelife.sacp.adobe_c2pa_wasm_audit.v1",
-  "auditedAtUtc": "2026-11-26T23:38:23.581Z",
+  "schema": "freelife.sacp.adobe_c2pa_wasm_audit.v2",
+  "auditedAtUtc": "2026-11-27T03:18:43.948Z",
   "probeEnvConfigured": false,
   "probeDirPresent": false,
   "sourceMode": "readonly_npm_cacache_tarball_in_memory",
   "packageName": "@contentauth/c2pa-web",
   "packageVersion": "0.17.2",
+  "tarballIntegrity": "sha512-VvUYHpwZhf7iBb//QLqUcTKnqIOU20M/uUuKBpYzfWB/vWlFNfuGHGJ4cmHlXN+s/ZZOO6DHSJYZeD5PuTC+5g==",
   "rustCoreHint": "c2pa-rs (wasm32-unknown-unknown)",
   "wasmBinary": {
     "filename": "c2pa_bg.wasm",
     "byteSize": 9169969,
-    "sizeMegabytes": 8.7452,
+    "sizeMiB": 8.7452,
+    "sizeDecimalMB": 9.17,
     "sha256": "320d66fe6d76cadad3de22733fe8301236608e193eed74b2d53e6e65a0b23c33",
     "exportCount": 60,
     "exportKinds": {
@@ -63,6 +65,11 @@
       "./c2pa_bg.js.__wbg_set_6be42768c690e380:function"
     ]
   },
+  "sacpStandaloneVerifierHtml": {
+    "relativePath": "verifier/verifier.html",
+    "byteSize": 67393,
+    "sha256": "5987b6c0096d22cfb84f38b36e49a94771b271e8eca72a4877afb4610a040688"
+  },
   "mediaAndMimeSupport": {
     "detectedRustAssetIoModules": [
       "bmff",
@@ -88,17 +95,14 @@
       "audio/wav",
       "application/c2pa"
     ],
-    "unsupportedAgentStreamMimes": [
+    "absentAgentStreamMimeStrings": [
       "application/jsonl",
       "application/x-ndjson"
     ]
   },
-  "behavioralTestResult": {
-    "testedInputFormats": [
-      "application/jsonl",
-      "application/x-ndjson",
-      "ISO/IEC 19566-5 JUMBF (freelife.sacp.v1)"
-    ],
+  "staticWasmExportAndStringInspection": {
+    "inspectionMethod": "WebAssembly.compile + export/import enumeration + .rodata string scan (static binary inspection; SDK runtime not instantiated)",
+    "sdkRuntimeInstantiated": false,
     "wasmCompilesCleanlyInNodeV24": true,
     "jsonlStreamHandlerPresentInWasm": false,
     "c2paCheckpointSentinelParserPresent": false,
@@ -118,6 +122,6 @@
       "wasmreader_manifestStore",
       "wasmreader_resourceToBytes"
     ],
-    "empiricalFinding": "Official @contentauth/c2pa-web WASM compiles media/container asset_io handlers (JPEG, PNG, BMFF/MP4, PDF, WebP, GIF, TIFF, RIFF, SVG, ID3) and has zero application/jsonl or append-only agent causal-DAG CAS handlers. SACP therefore carries agent causal capsules inside standard ISO/IEC 19566-5:2023 JUMBF superboxes (c2pa_carried_extension_superbox) verified in <20 KB of zero-dependency WebCrypto."
+    "empiricalFinding": "Static WebAssembly compilation and .rodata inspection of @contentauth/c2pa-web (9169969 bytes) identifies media/container asset_io module strings (JPEG, PNG, BMFF, PDF, GIF, TIFF, RIFF) and zero application/jsonl or application/x-ndjson stream strings. SACP v0.1.1 ships an experimental standalone ISO/IEC 19566-5:2023 JUMBF + COSE_Sign1 profile (experimental_standalone_sacp_jumbf_cose_profile) with a 67393-byte zero-dependency WebCrypto HTML verifier."
   }
 }

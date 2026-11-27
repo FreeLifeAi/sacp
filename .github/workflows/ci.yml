@@ -1,0 +1,31 @@
+name: SACP Conformance and Adversarial Regression CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+permissions:
+  contents: read
+
+jobs:
+  conformance:
+    name: Node 24 + Headless Browser Suite
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Verify zero external npm dependencies
+        run: test ! -d node_modules
+
+      - name: Run SACP conformance, adversarial regression, concurrent CAS, and headless Chrome suite
+        env:
+          SACP_REQUIRE_BROWSER: "1"
+        run: npm test
