@@ -107,7 +107,7 @@ export class EmbodiedRoverCustodyChain {
         safety_interlock_triggered: safetyInterlockTriggered
       },
       signer: this.signer,
-      timestampIso: sensorFrame.timestamp_iso || new Date().toISOString()
+      timestampIso: sensorFrame.timestamp_iso
     });
 
     this.causalPoseSummary.facts.push(
@@ -141,7 +141,6 @@ export class EmbodiedRoverCustodyChain {
     });
 
     const previousModelId = this.activeRuntimeManifest.model_id;
-    this.activeRuntimeManifest = nextRuntimeManifest;
 
     const tx = this.dag.appendTransition({
       streamId: this.streamId,
@@ -173,6 +172,7 @@ export class EmbodiedRoverCustodyChain {
       });
     }
 
+    this.activeRuntimeManifest = nextRuntimeManifest;
     const receipt = { handoff, transition: tx };
     this.hotSwapReceipts.push(receipt);
     return receipt;
@@ -185,6 +185,9 @@ export class EmbodiedRoverCustodyChain {
       pinnedHeadHash: this.dag.getStreamHead(this.streamId).headHash,
       trustBundle
     });
+    if (!verification.valid) {
+      return { roverId: this.roverId, flushedCapsuleCount: 0, lineageVerification: verification, flushedDigests: [] };
+    }
     const drained = [...this.offlineSpool];
     this.offlineSpool = [];
     return {

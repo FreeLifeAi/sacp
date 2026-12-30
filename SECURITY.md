@@ -12,8 +12,8 @@ Include a minimal reproduction script or byte fixture, the affected Node.js or b
 
 | Version | Supported | Runtime Floor |
 | :--- | :--- | :--- |
-| `0.1.2` | Yes | Node.js `>=24.0.0`, Evergreen Browser `WebCrypto` |
-| `0.1.0` - `0.1.1` | Superseded by `0.1.2` | Upgrade required |
+| `0.1.3` | Yes | Node.js `>=24.0.0`, Evergreen Browser `WebCrypto` |
+| `0.1.0` - `0.1.2` | Superseded by `0.1.3` | Upgrade required |
 
 ## Explicit Cryptographic and Operational Threat-Model Boundaries
 
@@ -28,7 +28,18 @@ Callers integrating `SACP` must account for the following verification boundarie
 3. **Logical SQLite Tombstone Redaction vs. Physical Media Erasure**:
    `SacpCasDag.tombstoneNodePayload()` replaces stored capsule payloads in SQLite with a signed tombstone JUMBF capsule (`sacp.tombstone.v1`) so hash-chain continuity remains verifiable after retention deletion. Updating SQLite rows performs logical store redaction only; it does not sanitize historical SSD flash pages, uncheckpointed WAL segments prior to checkpoint/vacuum, OS swap files, filesystem snapshots, or external backups.
 
-4. **Standalone Carrier, Browser Verifier, and Capability Prototype Scope (`v0.1.2`)**:
+4. **Standalone Carrier, Browser Verifier, and Capability Prototype Scope (`v0.1.3`)**:
    - `SACP_CARRIER_STATUS` is `experimental_standalone_sacp_jumbf_cose_profile`: capsules pack `jumd`, `cbor`, and `cose` boxes inside an ISO/IEC 19566-5:2023 `jumb` superbox using a project UUID, rather than a full C2PA 2.5 Manifest Store validated by third-party C2PA media SDKs.
    - `sacp/adapters/filecoin_ucan.mjs` implements `ucan_jwt_prototype_v0` capability chains, single-schema `AgentInvocation` EIP-712 digests signed by executor Ed25519 keys, stateful in-process capability-path `ExecutionBudgetLedger` tracking (in Node; `verifier/verifier.html` performs stateless cryptographic and caveat evaluation only), and software-synthesized `P-256` WebAuthn test assertions in repository fixtures (not hardware-attested FIDO2 authenticators or upstream UCAN 1.0 `varsig` envelopes).
    - `sacp/cas_dag.mjs` `evaluateShardHandoff()` is a deterministic 5-tuple manifest compatibility decision function, and `sacp/adapters/embodied_rover.mjs` is a deterministic simulated telemetry and safety-policy gate prototype.
+
+
+## Clock, redaction and witness boundaries
+
+A monotonic signer can still lie. Verify the full archive with `timestampPolicy: "strict"` if clock consistency matters. The last authenticated parent is the only time comparison on append. A future claim can stall that stream. The writer never advances the clock artificially. Keep policy evaluation time, validity windows and local revocation state separate from historical existence.
+
+A transition pin identifies a body, which omits the envelope signer, use assertions and validity window. A follow pin accepts any verified descendant of that body. To compare exact envelopes, retain the signed checkpoint digest and the witness key through a separate channel. An omitted or older checkpoint can otherwise go unnoticed.
+
+New local redactions require the original signing key. The signed origin in a tombstone is the redactor's assertion. Only previously retained evidence can corroborate the original signer or envelope after deletion. A legacy tombstone cannot provide that evidence. Treat redacted slots as unavailable for content, authorization and replay of application decisions. Metadata and commitments remain visible and may be linkable.
+
+The optional [witness](docs/witness-and-lineage-profile.md) trusts a separately pinned key, clock and declared uncertainty. An operator controlling two keys can control both clocks. The profile supplies no independent lower bound, proof of absence, global view, availability guarantee or key history. It cannot establish who hosted the data or at what time it was deleted. The offline browser does not verify these checkpoints.

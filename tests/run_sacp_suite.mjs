@@ -1,13 +1,16 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// SACP v0.1.2 Conformance, Adversarial Regression, Concurrent CAS & Headless Browser Suite
+// SACP v0.1.3 Conformance, Adversarial Regression, Concurrent CAS & Headless Browser Suite
 // Zero external npm dependencies (uses Node v24 built-in `node:crypto`, `node:sqlite`, `node:http`, `WebSocket`).
 
+import { installLegacyTombstone } from "./legacy.mjs";
+import { testBrowser013 } from "./browser013.mjs";
+import { testRelease013 } from "./release013.mjs";
 import { spawn } from "node:child_process";
 import { sign } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 import {
   cborSha256Hex,
@@ -59,8 +62,9 @@ import { startOpenVerifierServer } from "../verifier/serve_verifier.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const ROOT = resolve(__dirname, "..");
-const RUNTIME_DIR = resolve(ROOT, "evidence", "runtime_state");
-mkdirSync(RUNTIME_DIR, { recursive: true });
+const scratch = resolve(ROOT, "evidence", "runtime_state");
+mkdirSync(scratch, { recursive: true });
+const RUNTIME_DIR = mkdtempSync(join(scratch, "suite-"));
 
 const assertions = [];
 function assertCheck(id, condition, detail = "") {
@@ -109,7 +113,11 @@ async function launchHeadlessBrowser(chromeBin) {
     chromeBin,
     [
       "--headless=new",
-      "--no-sandbox",
+      "--user-data-dir=" + join(RUNTIME_DIR, "chrome-" + process.pid),
+      ...(process.platform === "linux" ? ["--no-sandbox"] : []),
+      "--disable-background-timer-throttling",
+      "--disable-renderer-backgrounding",
+      "--disable-backgrounding-occluded-windows",
       "--disable-gpu",
       "--disable-background-networking",
       "--disable-sync",
@@ -152,7 +160,7 @@ async function launchHeadlessBrowser(chromeBin) {
     const msg = JSON.parse(ev.data.toString());
     if (msg.method === "Network.requestWillBeSent") {
       const u = msg.params?.request?.url || "";
-      if (/^https?:/i.test(u) && !/^http:\/\/127\.0\.0\.1:\d+\//.test(u)) {
+      if (/^(https?|wss?):/i.test(u)) {
         externalNetworkUrls.push(u);
       }
     }
@@ -168,7 +176,12 @@ async function launchHeadlessBrowser(chromeBin) {
     const id = nextId++;
     const payload = sessionId ? { id, method, params, sessionId } : { id, method, params };
     return new Promise((res, rej) => {
-      pending.set(id, { res, rej });
+      if (process.env.SACP_TRACE) console.log("CDP", id, method, params.expression?.length ?? "");
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        rej(new Error("Chrome timeout on " + method + " #" + id));
+      }, 20000);
+      pending.set(id, { res: r => { clearTimeout(timer); res(r); }, rej: err => { clearTimeout(timer); rej(err); } });
       ws.send(JSON.stringify(payload));
     });
   }
@@ -185,8 +198,13 @@ async function launchHeadlessBrowser(chromeBin) {
     externalNetworkUrls,
     async close() {
       try { ws.close(); } catch {}
-      proc.kill("SIGTERM");
-      await new Promise(r => proc.once("exit", r));
+      if (proc.exitCode === null && proc.signalCode === null) {
+        const exited = new Promise(r => proc.once("exit", r));
+        proc.kill("SIGTERM");
+        const timer = setTimeout(() => proc.kill("SIGKILL"), 5000);
+        await exited;
+        clearTimeout(timer);
+      }
     }
   };
 }
@@ -619,13 +637,15 @@ const tStream1 = dag.appendTransition({ streamId: "tombstone-stream", expectedHe
 const tStream2 = dag.appendTransition({ streamId: "tombstone-stream", expectedHead: tStream1.nodeHash, runtimeModelId: "m", policyBundleHash: "p", outputText: "2", signer: signerAlpha });
 const tStream3 = dag.appendTransition({ streamId: "tombstone-stream", expectedHead: tStream2.nodeHash, runtimeModelId: "m", policyBundleHash: "p", outputText: "3", signer: signerAlpha });
 
-dag.tombstoneNodePayload(tStream2.nodeHash, {
+dag.db.exec("SAVEPOINT archival_fixture");
+installLegacyTombstone(dag, tStream2.nodeHash, {
   signer: signerUntrusted,
   reason: "untrusted_deletion_attempt",
   retentionPolicyVersion: "ret-v1"
 });
 const untrustedTombCheck = dag.verifyStreamLineage("tombstone-stream", { pinnedHeadHash: tStream3.nodeHash, trustBundle });
 
+dag.db.exec("ROLLBACK TO archival_fixture; RELEASE archival_fixture");
 dag.tombstoneNodePayload(tStream2.nodeHash, {
   signer: signerAlpha,
   reason: "scheduled_retention_redaction",
@@ -896,7 +916,7 @@ cqResurrectDag.close();
 const cqSingleDag = new SacpCasDag(":memory:");
 const cqSingle = new MozillaCqKnowledgeCommons({ dag: cqSingleDag });
 const singleProp = cqSingle.propose({ topic: "single", statement: "Single node claim", agentSigner: signerAlpha });
-cqSingleDag.tombstoneNodePayload(singleProp.capsuleTx.nodeHash, {
+installLegacyTombstone(cqSingleDag, singleProp.capsuleTx.nodeHash, {
   signer: signerUntrusted,
   reason: "untrusted_wipe",
   retentionPolicyVersion: "v1"
@@ -1434,16 +1454,19 @@ assertCheck("50_simulated_rover_offline_spool_swap_and_verified_flush",
 // P1-R13: Verify static WASM inspection receipt schema and exact verifier.html byte size
 const verifierHtmlDiskBytes = readFileSync(join(ROOT, "verifier", "verifier.html"));
 const wasmAuditReceipt = JSON.parse(readFileSync(join(ROOT, "evidence", "adobe_c2pa_wasm_audit.json"), "utf8"));
+const verifierReceipt = JSON.parse(readFileSync(join(ROOT, "evidence", "verifier.json"), "utf8"));
 assertCheck("51_wasm_audit_static_label_and_exact_verifier_byte_size",
   wasmAuditReceipt.staticWasmExportAndStringInspection !== undefined &&
   wasmAuditReceipt.behavioralTestResult === undefined &&
-  wasmAuditReceipt.sacpStandaloneVerifierHtml.byteSize === verifierHtmlDiskBytes.byteLength
+  verifierReceipt.byteSize === verifierHtmlDiskBytes.byteLength &&
+  verifierReceipt.sha256 === sha256Hex(verifierHtmlDiskBytes)
 );
 
 // ============================================================================
 // 5. Real Headless Browser Verification of `verifier/verifier.html` (`P1-R14`)
 // ============================================================================
-const chromeBin = locateBrowserBinary();
+testRelease013(assertCheck);
+const chromeBin = process.argv.includes("--node-only") ? null : locateBrowserBinary();
 if (!chromeBin && process.env.SACP_REQUIRE_BROWSER === "1") {
   throw new Error("SACP_REQUIRE_BROWSER=1 set, but no Chrome/Chromium binary was found");
 }
@@ -1452,9 +1475,10 @@ if (chromeBin) {
   const verifierSrv = await startOpenVerifierServer({ port: 0 });
   const browser = await launchHeadlessBrowser(chromeBin);
   try {
-    await browser.send("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 }, browser.sessionId);
-    await browser.send("Page.navigate", { url: verifierSrv.url }, browser.sessionId);
-    await new Promise(r => setTimeout(r, 300));
+    const served = await fetch(verifierSrv.url);
+    assertCheck("http_serves_exact_standalone_file", served.ok &&
+      Buffer.from(await served.arrayBuffer()).equals(verifierHtmlDiskBytes));
+    // Offline before the very first page byte, in an isolated browser profile.
     await browser.send("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: 0, uploadThroughput: 0 }, browser.sessionId);
 
     async function evalInBrowser(expr) {
@@ -1465,6 +1489,15 @@ if (chromeBin) {
       return r.result.value;
     }
 
+    const url = pathToFileURL(join(ROOT, "verifier", "verifier.html")).href;
+    const nav = await browser.send("Page.navigate", { url }, browser.sessionId);
+    if (nav.errorText) throw new Error(nav.errorText);
+    for (let i = 0; i < 100; i++) {
+      if (await evalInBrowser("typeof window.runBuiltInSelfCheck === 'function'")) break;
+      await new Promise(r => setTimeout(r, 25));
+    }
+    assertCheck("offline_file_loaded", await evalInBrowser("location.protocol === 'file:' && !navigator.onLine"));
+    await testBrowser013({ evalInBrowser, assertCheck });
     const selfCheck = await evalInBrowser("window.runBuiltInSelfCheck()");
     assertCheck("52_headless_browser_offline_built_in_selfcheck",
       selfCheck.selfCheckPassed === true &&
@@ -1636,5 +1669,6 @@ if (chromeBin) {
 dag.close();
 rmSync(RUNTIME_DIR, { recursive: true, force: true });
 
+console.log("Browser:", chromeBin ? "offline checks executed" : "skipped");
 const elapsedMs = (performance.now() - t0).toFixed(1);
 console.log(`SACP_OPEN_SUITE_PASSED: ${assertions.length}/${assertions.length} assertions in ${elapsedMs} ms`);

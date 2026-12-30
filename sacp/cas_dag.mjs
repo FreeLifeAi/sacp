@@ -2,6 +2,7 @@
 // Sovereign Agent Capsule Protocol (SACP) - Atomic CAS Causal Event DAG + Layer C Compatibility Decision
 // Backed by Node v24 built-in `node:sqlite` (WAL mode + busy_timeout), zero external dependencies.
 
+import { timestampMs } from "./time.mjs";
 import { DatabaseSync } from "node:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
@@ -226,6 +227,61 @@ export function extractSignedTransitionBodyFromCapsule(cap) {
   };
 }
 
+// Retain the v1 SQL projection. Only the signed capsule carries the origin extension.
+function tombstoneBody(cap) {
+  const { capsule_kind, purged, original_node_hash, stream_id, seq, parent_hash = null,
+    schema_order_sha256, schema_set_sha256, purged_at, retention_policy_version, reason } = cap;
+  return { capsule_kind, purged, original_node_hash, stream_id, seq, parent_hash,
+    schema_order_sha256, schema_set_sha256, purged_at, retention_policy_version, reason };
+}
+
+function envelopeOrigin(cap, digest) {
+  return {
+    jumbf_sha256: digest, signer_kid: cap.signer_kid, signer_pub_x: cap.signer_pub_x,
+    timestamp_iso: cap.timestamp_iso, nonce_sha256: cborSha256Hex(cap.nonce)
+  };
+}
+
+function validOrigin(cap, row) {
+  const o = cap.origin;
+  const hash = x => typeof x === "string" && /^[0-9a-f]{64}$/.test(x);
+  return o && o.signer_kid === cap.signer_kid && o.signer_pub_x === cap.signer_pub_x &&
+    hash(o.jumbf_sha256) && hash(o.nonce_sha256) && typeof o.timestamp_iso === "string" &&
+    Number.isFinite(timestampMs(cap.purged_at)) &&
+    (row.created_at === undefined || row.created_at === o.timestamp_iso) &&
+    (row.nonce === undefined || cborSha256Hex(row.nonce) === o.nonce_sha256);
+}
+
+// Writes need authentic stored bytes even after key expiry. This is a local
+// integrity check, never a substitute for verifier-supplied trust or use policy.
+function readStoredOrigin(row) {
+  if (!row || !verifySacpJumbf(row.jumbfBytes).signatureValid) throw new Error("invalid_stored_signature");
+  const cap = parseSacpJumbf(row.jumbfBytes).capsule;
+  const deleted = cap.capsule_kind === "sacp.tombstone.v1";
+  const body = deleted ? tombstoneBody(cap) : extractSignedTransitionBodyFromCapsule(cap);
+  const digest = sha256Hex(row.jumbfBytes);
+  if (cap.dag_node_hash !== row.node_hash || cap.stream_id !== row.stream_id ||
+      cap.seq !== row.seq || cap.parent_hash !== row.parent_hash ||
+      cap.signer_kid !== row.signer_kid || digest !== row.jumbf_sha256 ||
+      cap.schema_order_sha256 !== row.schema_order_sha256 || cap.schema_set_sha256 !== row.schema_set_sha256 ||
+      deleted !== Boolean(row.purged) || cborSha256Hex(body) !== cborSha256Hex(row.nodeBody)) {
+    throw new Error("stored_origin_mismatch");
+  }
+  if (deleted) {
+    if (!cap.purged || cap.original_node_hash !== row.node_hash || !validOrigin(cap, row)) {
+      throw new Error("missing_or_invalid_tombstone_origin");
+    }
+    return cap.origin;
+  }
+  if (cap.purged || cborSha256Hex(body) !== row.node_hash || cap.timestamp_iso !== row.created_at ||
+      cap.nonce !== row.nonce || cap.runtime_model_id !== row.runtime_model_id ||
+      cap.policy_bundle_hash !== row.policy_bundle_hash || cap.prompt_sha256 !== row.prompt_sha256 ||
+      cap.output_sha256 !== row.output_sha256 || cap.tool_io_sha256 !== row.tool_io_sha256) {
+    throw new Error("stored_origin_mismatch");
+  }
+  return envelopeOrigin(cap, digest);
+}
+
 export class SacpCasDag {
   constructor(dbPath = ":memory:") {
     this.dbPath = dbPath;
@@ -338,12 +394,12 @@ export class SacpCasDag {
     extraPayload = {},
     signer,
     nonce = null,
-    timestampIso = new Date().toISOString(),
+    timestampIso,
     validFrom = "2026-01-01T00:00:00Z",
     validUntil = "2028-01-01T00:00:00Z",
     cawgOverrides = null
   }) {
-    if (!streamId) throw new Error("streamId is required");
+    if (typeof streamId !== "string" || !streamId) throw new Error("streamId is required");
     if (!runtimeModelId) throw new Error("runtimeModelId is required");
     if (!policyBundleHash) throw new Error("policyBundleHash is required");
     if (!signer) throw new Error("Ed25519 signer is required");
@@ -363,6 +419,8 @@ export class SacpCasDag {
       const nextSeq = currentSeq + 1;
       const effectiveNonce = nonce !== null && nonce !== undefined ? String(nonce) : `${streamId}:${nextSeq}`;
 
+      if (!effectiveNonce) throw new Error("empty_nonce");
+
       // 1. Genuine Replay Detection FIRST (catches replayed idempotency nonces even when expectedHead matches!)
       const existingNonceRow = this.db.prepare(
         "SELECT node_hash FROM dag_nodes WHERE stream_id = ? AND nonce = ?"
@@ -376,6 +434,7 @@ export class SacpCasDag {
         });
       }
 
+      if (timestampIso === undefined) timestampIso = new Date().toISOString();
       const candidateBody = {
         stream_id: streamId,
         seq: nextSeq,
@@ -432,6 +491,17 @@ export class SacpCasDag {
           actualHead,
           forkId
         });
+      }
+
+      // Preserve replay and stale-CAS precedence. Never synthesize a later clock.
+      const instant = timestampMs(timestampIso);
+      if (!Number.isFinite(instant)) throw new Error("invalid_timestamp_iso");
+      if (current) {
+        const parent = this.getNode(actualHead);
+        if (parent?.seq !== currentSeq || parent.stream_id !== streamId) throw new Error("stored_head_mismatch");
+        const previous = timestampMs(readStoredOrigin(parent).timestamp_iso);
+        if (!Number.isFinite(previous)) throw new Error("invalid_parent_timestamp");
+        if (instant < previous) throw new Error("timestamp_regression");
       }
 
       const capsuleBody = {
@@ -534,48 +604,63 @@ export class SacpCasDag {
       throw new Error("tombstoneNodePayload requires a non-empty retentionPolicyVersion");
     }
 
-    const row = this.db.prepare(
-      "SELECT node_hash, stream_id, seq, parent_hash, schema_order_sha256, schema_set_sha256 FROM dag_nodes WHERE node_hash = ?"
-    ).get(nodeHash);
-    if (!row) return 0;
+    if (!Number.isFinite(timestampMs(purgedAtIso))) throw new Error("invalid_purged_at");
+    this._execWithBusyRetry("BEGIN IMMEDIATE");
+    try {
+      const row = this.getNode(nodeHash);
+      if (!row) {
+        this.db.exec("ROLLBACK");
+        return 0;
+      }
+      if (row.purged) throw new Error("already_tombstoned");
+      const origin = readStoredOrigin(row);
+      if (signer.keyId !== origin.signer_kid || signer.publicKeyX !== origin.signer_pub_x) {
+        throw new Error("original_signer_required");
+      }
 
-    const tombstoneRecord = {
-      capsule_kind: "sacp.tombstone.v1",
-      purged: true,
-      original_node_hash: row.node_hash,
-      stream_id: row.stream_id,
-      seq: row.seq,
-      parent_hash: row.parent_hash ?? null,
-      schema_order_sha256: row.schema_order_sha256,
-      schema_set_sha256: row.schema_set_sha256,
-      purged_at: String(purgedAtIso),
-      retention_policy_version: retentionPolicyVersion.trim(),
-      reason: reason.trim()
-    };
+      const tombstoneRecord = {
+        capsule_kind: "sacp.tombstone.v1",
+        purged: true,
+        original_node_hash: row.node_hash,
+        stream_id: row.stream_id,
+        seq: row.seq,
+        parent_hash: row.parent_hash ?? null,
+        schema_order_sha256: row.schema_order_sha256,
+        schema_set_sha256: row.schema_set_sha256,
+        purged_at: String(purgedAtIso),
+        retention_policy_version: retentionPolicyVersion.trim(),
+        reason: reason.trim()
+      };
 
-    const packedTombstone = packSacpJumbf({
-      capsule: {
-        capsule_id: `sacp-tombstone-${row.node_hash.slice(0, 20)}`,
-        dag_node_hash: row.node_hash,
-        ...tombstoneRecord,
-        valid_from: validFrom,
-        valid_until: validUntil
-      },
-      signer
-    });
+      const packedTombstone = packSacpJumbf({
+        capsule: {
+          capsule_id: `sacp-tombstone-${row.node_hash.slice(0, 20)}`,
+          dag_node_hash: row.node_hash,
+          ...tombstoneRecord,
+          origin,
+          valid_from: validFrom,
+          valid_until: validUntil
+        },
+        signer
+      });
 
-    const info = this.db.prepare(`
-      UPDATE dag_nodes
-      SET jumbf_blob = ?, jumbf_sha256 = ?, signer_kid = ?, node_json = ?, purged = 1
-      WHERE node_hash = ?
-    `).run(
-      packedTombstone.jumbfBytes,
-      packedTombstone.jumbfSha256,
-      signer.keyId,
-      JSON.stringify(tombstoneRecord),
-      nodeHash
-    );
-    return info.changes;
+      const info = this.db.prepare(`
+        UPDATE dag_nodes
+        SET jumbf_blob = ?, jumbf_sha256 = ?, signer_kid = ?, node_json = ?, purged = 1
+        WHERE node_hash = ?
+      `).run(
+        packedTombstone.jumbfBytes,
+        packedTombstone.jumbfSha256,
+        origin.signer_kid,
+        JSON.stringify(tombstoneRecord),
+        nodeHash
+      );
+      this.db.exec("COMMIT");
+      return info.changes;
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
   }
 
   getNode(nodeHash) {
@@ -606,13 +691,53 @@ export class SacpCasDag {
    * `nodeBody`, and SQLite index columns. Unsigned SQLite columns and unsigned `purged` flags
    * are never trusted independently.
    */
-  verifyStreamLineage(streamId, {
-    pinnedHeadHash = null,
-    expectedSchemaOrderSha256 = null,
-    trustBundle = null,
-    evaluationTimeIso = new Date().toISOString(),
-    overrideNodes = null
-  } = {}) {
+  verifyStreamLineage(streamId, { overrideNodes = null, ...options } = {}) {
+    const storedStream = overrideNodes === null ? this.getStreamHead(streamId) : null;
+    const nodes = overrideNodes ?? this.getStreamNodes(streamId);
+    const result = SacpCasDag.#verifyNodes(streamId, nodes, options, storedStream);
+    if (result.valid) result.visibleForkCount = this.listForks(streamId).length;
+    return result;
+  }
+
+  // Same verifier without a SQLite index. No supplied projections or fork counts.
+  static verifyCapsuleLineage(streamId, capsules, options = {}) {
+    try {
+      if (!Array.isArray(capsules)) throw new Error("capsules_required");
+      const nodes = capsules.map(bytes => {
+        if (!(bytes instanceof Uint8Array)) throw new Error("capsule_bytes_required");
+        const jumbfBytes = Uint8Array.from(bytes);
+        const cap = parseSacpJumbf(jumbfBytes).capsule;
+        const purged = cap.capsule_kind === "sacp.tombstone.v1";
+        return {
+          jumbfBytes, purged, node_hash: cap.dag_node_hash, stream_id: cap.stream_id,
+          seq: cap.seq, parent_hash: cap.parent_hash, schema_order_sha256: cap.schema_order_sha256,
+          schema_set_sha256: cap.schema_set_sha256,
+          nodeBody: purged ? tombstoneBody(cap) : extractSignedTransitionBodyFromCapsule(cap)
+        };
+      });
+      return SacpCasDag.#verifyNodes(streamId, nodes, options, null);
+    } catch (err) {
+      return { valid: false, reason: "malformed_capsules", detail: err.message };
+    }
+  }
+
+  static #verifyNodes(streamId, nodes, {
+    pinnedHeadHash = null, pinMode = "exact", pinnedHeadSeq = null,
+    timestampPolicy = "warn", expectedSchemaOrderSha256 = null,
+    trustBundle = null, evaluationTimeIso = new Date().toISOString()
+  }, storedStream) {
+    if (typeof streamId !== "string" || !streamId) {
+      return { valid: false, reason: "invalid_stream_id", checkedNodes: 0 };
+    }
+    if (!["exact", "ancestor"].includes(pinMode) ||
+        (pinnedHeadHash !== null && (typeof pinnedHeadHash !== "string" || !pinnedHeadHash)) ||
+        (pinnedHeadSeq !== null && (!Number.isSafeInteger(pinnedHeadSeq) || pinnedHeadSeq < 1 || !pinnedHeadHash)) ||
+        (pinMode === "ancestor" && !pinnedHeadHash)) {
+      return { valid: false, reason: "invalid_pin", checkedNodes: 0 };
+    }
+    if (!["warn", "strict"].includes(timestampPolicy)) {
+      return { valid: false, reason: "invalid_timestamp_policy", checkedNodes: 0 };
+    }
     if (!trustBundle || typeof trustBundle !== "object" || !Array.isArray(trustBundle.trustedSigners)) {
       return {
         valid: false,
@@ -622,10 +747,8 @@ export class SacpCasDag {
       };
     }
 
-    const storedStream = !overrideNodes ? this.getStreamHead(streamId) : null;
-    const nodes = overrideNodes || this.getStreamNodes(streamId);
     if (!nodes.length) {
-      if (!overrideNodes && (storedStream.headHash !== null || storedStream.seq !== 0)) {
+      if (storedStream && (storedStream.headHash !== null || storedStream.seq !== 0)) {
         return {
           valid: false,
           reason: "sqlite_stream_head_table_mismatch",
@@ -642,6 +765,32 @@ export class SacpCasDag {
     let baselineSchemaSetSha256 = null;
     const seenHashes = new Set();
     const seenNonces = new Set();
+    const warnings = [];
+    const records = [];
+    let highWater = -Infinity;
+    function observe(cap, origin, redacted) {
+      const seq = cap.seq;
+      const instant = timestampMs(origin?.timestamp_iso);
+      const code = !origin ? "legacy_tombstone_origin_unknown" :
+        !Number.isFinite(instant) ? "invalid_timestamp_iso" :
+        instant < highWater ? "timestamp_regression" : null;
+      if (code) {
+        if (timestampPolicy === "strict") return { valid: false, reason: code, seq, checkedNodes: seq - 1 };
+        warnings.push({ seq, code });
+      }
+      if (Number.isFinite(instant)) highWater = Math.max(highWater, instant);
+      if (origin) {
+        if (seenNonces.has(origin.nonce_sha256)) {
+          return { valid: false, reason: `replay_or_tampered_nonce_at_seq_${seq}`, checkedNodes: seq - 1 };
+        }
+        seenNonces.add(origin.nonce_sha256);
+      }
+      if (!storedStream) records.push({
+        seq, node_hash: cap.dag_node_hash, parent_hash: cap.parent_hash ?? null,
+        schema_order_sha256: cap.schema_order_sha256, schema_set_sha256: cap.schema_set_sha256,
+        redacted, origin
+      });
+    }
 
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
@@ -680,23 +829,12 @@ export class SacpCasDag {
           typeof tCap.retention_policy_version === "string" &&
           typeof tCap.reason === "string"
         )
-          ? {
-              capsule_kind: "sacp.tombstone.v1",
-              purged: true,
-              original_node_hash: tCap.original_node_hash,
-              stream_id: tCap.stream_id,
-              seq: tCap.seq,
-              parent_hash: tCap.parent_hash ?? null,
-              schema_order_sha256: tCap.schema_order_sha256,
-              schema_set_sha256: tCap.schema_set_sha256,
-              purged_at: tCap.purged_at,
-              retention_policy_version: tCap.retention_policy_version,
-              reason: tCap.reason
-            }
+          ? tombstoneBody(tCap)
           : null;
         const tombstoneFieldsValid = (
           expectedTombstoneBody !== null &&
           tCap.purged === true &&
+          (!Object.hasOwn(tCap, "origin") || validOrigin(tCap, n)) &&
           tCap.original_node_hash === n.node_hash &&
           tCap.dag_node_hash === n.node_hash &&
           tCap.stream_id === streamId &&
@@ -749,6 +887,8 @@ export class SacpCasDag {
           };
         }
 
+        const issue = observe(tCap, tCap.origin ?? null, true);
+        if (issue) return issue;
         tombstonedCount++;
         prevHash = tCap.original_node_hash;
         continue;
@@ -833,11 +973,12 @@ export class SacpCasDag {
       if (seenHashes.has(cap.dag_node_hash)) {
         return { valid: false, reason: `replay_duplicate_node_at_seq_${expectedSeq}`, checkedNodes: i };
       }
-      if (seenNonces.has(cap.nonce) || (n.nonce !== undefined && n.nonce !== cap.nonce)) {
+      if (typeof cap.nonce !== "string" || !cap.nonce || (n.nonce !== undefined && n.nonce !== cap.nonce)) {
         return { valid: false, reason: `replay_or_tampered_nonce_at_seq_${expectedSeq}`, checkedNodes: i };
       }
       seenHashes.add(cap.dag_node_hash);
-      seenNonces.add(cap.nonce);
+      const issue = observe(cap, envelopeOrigin(cap, jumbfRes.jumbfSha256), false);
+      if (issue) return issue;
 
       if (baselineSchemaSetSha256 === null) {
         baselineSchemaSetSha256 = cap.schema_set_sha256;
@@ -859,7 +1000,7 @@ export class SacpCasDag {
       prevHash = cap.dag_node_hash;
     }
 
-    if (!overrideNodes) {
+    if (storedStream) {
       const headMatches = storedStream.headHash === null
         ? nodes.length === 0
         : (prevHash === storedStream.headHash && nodes.length === storedStream.seq);
@@ -876,7 +1017,11 @@ export class SacpCasDag {
       }
     }
 
-    if (pinnedHeadHash && prevHash !== pinnedHeadHash) {
+    // All rows, including any extension past the pin, must pass first.
+    const pinnedSeq = pinnedHeadHash === null ? null :
+      nodes.findIndex(n => n.node_hash === pinnedHeadHash) + 1;
+    if (pinnedHeadHash !== null && (!pinnedSeq || (pinMode === "exact" && prevHash !== pinnedHeadHash) ||
+        (pinnedHeadSeq !== null && pinnedHeadSeq !== pinnedSeq))) {
       return {
         valid: false,
         reason: "rollback_detected_against_pinned_head",
@@ -892,7 +1037,8 @@ export class SacpCasDag {
       tombstonedCount,
       checkedNodes: nodes.length,
       activeHeadHash: prevHash,
-      visibleForkCount: this.listForks(streamId).length
+      warnings, timestampPolicy, pinnedSeq, pinMode: pinnedSeq ? pinMode : null,
+      ...(!storedStream ? { records } : {})
     };
   }
 

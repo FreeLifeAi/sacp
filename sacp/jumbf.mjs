@@ -445,6 +445,10 @@ export function packSacpJumbf({
   const privKey = signer.privateKey || importEd25519PrivateKeyFromJwk(signer.publicKeyX, signer.privateKeyD);
   const keyId = signer.keyId || encodeDidKeyEd25519(signer.publicKeyX);
   const publicKeyX = signer.publicKeyX;
+  const derived = createPublicKey(privKey).export({ format: "jwk" });
+  if (derived.crv !== "Ed25519" || derived.x !== publicKeyX) {
+    throw new Error("signer_key_pair_mismatch");
+  }
 
   if (keyId.startsWith("did:key:z")) {
     const decoded = decodeDidKeyEd25519(keyId);
@@ -603,6 +607,7 @@ export function verifySacpJumbf(jumbfBytes, {
     signatureValid: false,
     signerTrusted: false,
     revoked: false,
+    headChecked: false,
     headCurrent: false,
     usePermitted: false,
     carrierClassification: SACP_CARRIER_STATUS
@@ -691,7 +696,9 @@ export function verifySacpJumbf(jumbfBytes, {
   }
 
   // Compute orthogonal verification dimensions once cryptographic signature is proven
-  const headCurrent = expectedHeadHash ? parsed.capsule.dag_node_hash === expectedHeadHash : true;
+  const headChecked = expectedHeadHash != null;
+  const headCurrent = !headChecked || (typeof expectedHeadHash === "string" &&
+    expectedHeadHash.length > 0 && parsed.capsule.dag_node_hash === expectedHeadHash);
   const cawg = parsed.capsule.assertions?.["cawg.training-mining"];
   const useCheck = evaluateCawgUse(cawg, requestedUse, satisfiedConstraints);
   const usePermitted = Boolean(useCheck.found && useCheck.allow);
@@ -727,6 +734,7 @@ export function verifySacpJumbf(jumbfBytes, {
     signatureValid,
     signerTrusted,
     revoked,
+    headChecked,
     headCurrent,
     usePermitted
   };
