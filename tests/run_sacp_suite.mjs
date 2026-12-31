@@ -1,8 +1,12 @@
 #!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
-// SACP v0.1.3 Conformance, Adversarial Regression, Concurrent CAS & Headless Browser Suite
+// SACP v0.1.4 Conformance, Adversarial Regression, Concurrent CAS & Headless Browser Suite
 // Zero external npm dependencies (uses Node v24 built-in `node:crypto`, `node:sqlite`, `node:http`, `WebSocket`).
 
+import "../verifier/sync.mjs";
+import { testBudget014, testBudgetBrowser014 } from "./budget014.mjs";
+import { testPicker014 } from "./picker014.mjs";
+import { testSql014 } from "./sql014.mjs";
 import { installLegacyTombstone } from "./legacy.mjs";
 import { testBrowser013 } from "./browser013.mjs";
 import { testRelease013 } from "./release013.mjs";
@@ -1117,6 +1121,7 @@ const computeReceiptB = createUcanExecutionReceipt({
   executorEd25519Signer: advWorker
 });
 const wrongAssetReceipt = createUcanExecutionReceipt({
+  allowInvalidForTesting: true,
   ucanToken: mergedDagLeafUcan.token,
   invocation: {
     nonce: "wrong-asset-inv",
@@ -1293,12 +1298,14 @@ const zeroSpendUcan = issueUcanToken({
   expiresAtUnix: evalUnix + 3600
 });
 const zeroSpendViolation = createUcanExecutionReceipt({
+  allowInvalidForTesting: true,
   ucanToken: zeroSpendUcan.token,
   invocation: { resource: "sacp://enclave/storage/item1", action: "agent/invoke", toolName: "ipfs_pin", spendAttoFil: "1", inputPayload: {}, outputPayload: {} },
   executorEd25519Signer: advWorker,
   delegatorWebAuthnP256Signer: advTrustedPasskey
 });
 const traversalBundle = createUcanExecutionReceipt({
+  allowInvalidForTesting: true,
   ucanToken: zeroSpendUcan.token,
   invocation: { resource: "sacp://enclave/storage/../secret", action: "agent/invoke", toolName: "ipfs_pin", spendAttoFil: "0", inputPayload: {}, outputPayload: {} },
   executorEd25519Signer: advWorker,
@@ -1466,6 +1473,8 @@ assertCheck("51_wasm_audit_static_label_and_exact_verifier_byte_size",
 // 5. Real Headless Browser Verification of `verifier/verifier.html` (`P1-R14`)
 // ============================================================================
 testRelease013(assertCheck);
+await testSql014({ assertCheck });
+const deck = testBudget014(assertCheck);
 const chromeBin = process.argv.includes("--node-only") ? null : locateBrowserBinary();
 if (!chromeBin && process.env.SACP_REQUIRE_BROWSER === "1") {
   throw new Error("SACP_REQUIRE_BROWSER=1 set, but no Chrome/Chromium binary was found");
@@ -1498,6 +1507,8 @@ if (chromeBin) {
     }
     assertCheck("offline_file_loaded", await evalInBrowser("location.protocol === 'file:' && !navigator.onLine"));
     await testBrowser013({ evalInBrowser, assertCheck });
+    await testPicker014({ assertCheck, evalInBrowser, browser });
+    await testBudgetBrowser014({ assertCheck, evalInBrowser, deck });
     const selfCheck = await evalInBrowser("window.runBuiltInSelfCheck()");
     assertCheck("52_headless_browser_offline_built_in_selfcheck",
       selfCheck.selfCheckPassed === true &&

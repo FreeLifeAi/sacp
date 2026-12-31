@@ -4,7 +4,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>SACP Open Verifier (v0.1.3) - Offline JUMBF + CBOR + CAWG 1.1 + Capability Receipts</title>
+  <title>SACP Open Verifier (v0.1.4) - Offline JUMBF + CBOR + CAWG 1.1 + Capability Receipts</title>
   <style>
     :root {
       --bg: #0a0e16;
@@ -52,6 +52,9 @@
     textarea { font: 12px/1.4 var(--mono); min-height: 68px; resize: vertical; }
     button { cursor: pointer; }
     button.primary { background: #0284c7; border-color: #38bdf8; color: #fff; font-weight: 600; }
+    #out[data-decision="ALLOW"] { border-color: var(--ok); }
+    #out[data-decision="DENY"] { border-color: var(--err); }
+    #out[data-decision="UNESTABLISHED"], #out[data-decision="UNTRUSTED"] { border-color: #f4bd5f; }
     pre {
       background: #06090f;
       border: 1px solid var(--border);
@@ -68,13 +71,17 @@
   <main>
     <section class="card">
       <div class="tag">Apache-2.0 Open Protocol Layer | Zero Network Calls | Stock Browser WebCrypto</div>
-      <h1>Sovereign Agent Capsule Protocol (SACP v0.1.3) - Standalone Offline Verifier</h1>
-      <p class="sub">Verifies standalone ISO/IEC 19566-5:2023 JUMBF superboxes (<code>experimental_standalone_sacp_jumbf_cose_profile</code>), RFC 8949 Canonical CBOR, W3C <code>did:key:z6Mk...</code>, RFC 9052 COSE_Sign1 Ed25519 (with strict <code>crit</code> header enforcement), fail-closed CAWG 1.1 namespaced permissions, capability-delegation receipts (<code>ucan_jwt_prototype_v0</code> + EIP-712 + WebAuthn P-256; stateless signature and caveat evaluation at evaluation time without persistent replay/spend ledger admission), and simulated rover telemetry chains offline. Unanchored capsules without a pinned trust bundle fail closed as <code>UNTRUSTED</code>.</p>
+      <h1>Sovereign Agent Capsule Protocol (SACP v0.1.4) - Standalone Offline Verifier</h1>
+      <p class="sub">Check JUMBF signatures, exact head pins and CAWG permissions offline. For delegation receipts, the verifier also checks the signed UCAN chain, invocation, applicable WebAuthn policy and budget. Each selection starts a fresh ledger. Verification covers only the evidence supplied here.</p>
 
       <div class="controls">
         <div class="field" style="grid-column: 1 / -1;">
-          <label for="trust-bundle-in">Pinned Trust Bundle JSON (required for ALLOW; empty fails closed as UNTRUSTED)</label>
+          <label for="trust-bundle-in">Pinned JUMBF trust bundle (required for signed envelopes)</label>
           <textarea id="trust-bundle-in" placeholder='{"trustedSigners":[{"keyId":"did:key:z6Mk...","publicKeyX":"..."}],"revokedKeyIds":[]}'></textarea>
+        </div>
+        <div class="field">
+          <label for="trusted-root-in">Trusted UCAN root DID (required for receipts)</label>
+          <input type="text" id="trusted-root-in" placeholder="Independent did:key:z6Mk… pin">
         </div>
         <div class="field">
           <label for="expected-head-in">Exact head hash (optional). Leave blank to skip the head check.</label>
@@ -100,13 +107,14 @@
       </div>
 
       <div class="drop" id="drop-zone">
-        <div>Drop a signed <code>.jumbf</code> capsule file here or select from disk:</div>
+        <label for="file-in">Select one or more <code>.jumbf</code> capsules or JSON receipt bundles in ledger order.</label>
+        <p class="sub">Use a JSON array or <code>{"receipts":[…]}</code> for an explicit order. Raw receipts have no JUMBF envelope or CAWG check. Supply trust pins separately.</p>
         <div style="margin-top:0.6rem; display:flex; gap:0.6rem; justify-content:center; flex-wrap:wrap;">
-          <input type="file" id="file-in" accept=".jumbf,application/octet-stream,application/c2pa">
+          <input type="file" id="file-in" multiple accept=".jumbf,.json,application/json,application/octet-stream,application/c2pa">
           <button class="primary" onclick="runBuiltInSelfCheck()">Run Built-In Offline WebCrypto Self-Check</button>
         </div>
       </div>
-      <pre id="out">Offline WebCrypto Verifier Ready (0 external network dependencies; fail-closed trust anchoring active).</pre>
+      <pre id="out" role="status">Ready for offline verification.</pre>
     </section>
   </main>
 
@@ -118,12 +126,530 @@
     const SACP_CARRIER_STATUS = "experimental_standalone_sacp_jumbf_cose_profile";
     const SACP_JUMBF_UUID_HEX = "f1ee11fe5ac04c2a9a110000005ac001";
     const UCAN_PROTOTYPE_TOKEN_FORMAT = "ucan_jwt_prototype_v0";
-    const SUPPORTED_SPEND_ASSETS = Object.freeze({
-      attoFIL: Object.freeze({ asset: "attoFIL", kind: "native", chainId: 314, decimals: 18 }),
-      USDFC: Object.freeze({ asset: "USDFC", kind: "erc20", chainId: 314, decimals: 18 })
-    });
     const COSE_ALG_EDDSA = -8;
-    const MAX_UINT256 = (1n << 256n) - 1n;
+// BEGIN INLINE BUDGET POLICY
+// SPDX-License-Identifier: Apache-2.0
+// Pure policy shared by Node and the standalone browser (verifier/sync.mjs).
+const MAX_UINT256 = (1n << 256n) - 1n;
+
+const SUPPORTED_SPEND_ASSETS = Object.freeze({
+  attoFIL: Object.freeze({ asset: "attoFIL", kind: "native", chainId: 314, decimals: 18 }),
+  USDFC: Object.freeze({ asset: "USDFC", kind: "erc20", chainId: 314, decimals: 18 })
+});
+
+function hasPathTraversal(uriStr) {
+  if (typeof uriStr !== "string" || uriStr.length === 0) return true;
+  if (uriStr.includes("..")) return true;
+  const decoded = (() => {
+    try { return decodeURIComponent(uriStr); } catch { return ".."; }
+  })();
+  return decoded.includes("..");
+}
+
+function checkResourceScopeMatch(grantedWith, targetWith) {
+  if (hasPathTraversal(grantedWith) || hasPathTraversal(targetWith)) {
+    return false;
+  }
+  if (grantedWith === "*") {
+    return true;
+  }
+  if (grantedWith.endsWith("/*")) {
+    const base = grantedWith.slice(0, -2);
+    return targetWith === base || targetWith === grantedWith || targetWith.startsWith(base + "/");
+  }
+  return targetWith === grantedWith;
+}
+
+function extractCapabilitySpendPolicy(nb = {}) {
+  if (!nb || typeof nb !== "object" || Array.isArray(nb) ||
+      (nb.allowedTools !== undefined && (!Array.isArray(nb.allowedTools) ||
+        nb.allowedTools.some(t => typeof t !== "string"))) ||
+      (nb.spendAsset !== undefined && (typeof nb.spendAsset !== "string" || !Object.hasOwn(SUPPORTED_SPEND_ASSETS, nb.spendAsset)))) {
+    return { invalid: true, reason: "invalid_capability_caveat" };
+  }
+  const hasAttoFil = nb.maxSpendAttoFil !== undefined;
+  const hasGeneric = nb.maxSpendAmount !== undefined;
+  if (!hasAttoFil && !hasGeneric) {
+    return { constrained: false, spendAsset: nb.spendAsset || null, maxAmount: null };
+  }
+  const spendAsset = nb.spendAsset || "attoFIL";
+  if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
+    return { invalid: true, reason: "unsupported_capability_spend_asset" };
+  }
+  if (hasAttoFil && spendAsset !== "attoFIL") {
+    return { invalid: true, reason: "conflicting_attofil_cap_and_spend_asset" };
+  }
+  let maxAmount;
+  try {
+    maxAmount = amount(hasGeneric ? nb.maxSpendAmount : nb.maxSpendAttoFil);
+    if (hasAttoFil && hasGeneric && amount(nb.maxSpendAttoFil) !== maxAmount) {
+      return { invalid: true, reason: "conflicting_capability_caps" };
+    }
+  } catch {
+    return { invalid: true, reason: "invalid_capability_max_spend_integer" };
+  }
+  return { constrained: true, spendAsset, maxAmount };
+}
+
+function checkCapabilityAttenuation(parentCap, childCap) {
+  if (!parentCap || !childCap) {
+    return { ok: false, reason: "missing_capability_entry" };
+  }
+  if (!checkResourceScopeMatch(parentCap.with, childCap.with)) {
+    return { ok: false, reason: "resource_scope_or_traversal_escalation" };
+  }
+  if (parentCap.can !== "*" && childCap.can !== parentCap.can) {
+    return { ok: false, reason: "capability_action_escalation" };
+  }
+  const pNb = parentCap.nb || {};
+  const cNb = childCap.nb || {};
+  if (Array.isArray(pNb.allowedTools)) {
+    if (!Array.isArray(cNb.allowedTools) || cNb.allowedTools.some(t => !pNb.allowedTools.includes(t))) {
+      return { ok: false, reason: "unauthorized_tool_escalation_in_delegation" };
+    }
+  }
+  const pSpend = extractCapabilitySpendPolicy(pNb);
+  const cSpend = extractCapabilitySpendPolicy(cNb);
+  if (pSpend.invalid) return { ok: false, reason: pSpend.reason };
+  if (cSpend.invalid) return { ok: false, reason: cSpend.reason };
+
+  if (pSpend.spendAsset && pSpend.spendAsset !== cSpend.spendAsset) {
+    return { ok: false, reason: "spend_asset_mismatch_in_delegation" };
+  }
+  if (pSpend.constrained) {
+    if (!cSpend.constrained || cSpend.spendAsset !== pSpend.spendAsset) {
+      return { ok: false, reason: "missing_child_spend_cap_attenuation" };
+    }
+    if (cSpend.maxAmount > pSpend.maxAmount) {
+      return { ok: false, reason: "unauthorized_spend_escalation_in_delegation" };
+    }
+  }
+  return { ok: true };
+}
+
+function doesCapabilityCoverInvocation(cap, { resource, action, toolName, spendAsset }) {
+  if (!cap || !checkResourceScopeMatch(cap.with, resource)) {
+    return { match: false, reason: "invocation_outside_granted_resource_or_action" };
+  }
+  if (cap.can !== "*" && cap.can !== action) {
+    return { match: false, reason: "invocation_outside_granted_resource_or_action" };
+  }
+  const allowedTools = cap.nb?.allowedTools;
+  if (Array.isArray(allowedTools) && !allowedTools.includes(toolName)) {
+    return { match: false, reason: "unauthorized_tool_invocation" };
+  }
+  const capSpend = extractCapabilitySpendPolicy(cap.nb || {});
+  if (capSpend.invalid) {
+    return { match: false, reason: capSpend.reason };
+  }
+  if (capSpend.spendAsset && capSpend.spendAsset !== spendAsset) {
+    return { match: false, reason: "spend_asset_mismatch" };
+  }
+  return { match: true, capSpend };
+}
+
+/**
+ * Stateful replay-nonce and capability-path-scoped cumulative budget ledger.
+ * Tracks spend per `(tokenDigest, capIndex, spendAsset)` along the authorizing leaf-to-root
+ * capability attenuation path so narrower tool-specific capabilities (`nb.allowedTools`) cannot
+ * borrow a sibling tool's larger cap, while still enforcing shared parent capability ceilings.
+ */
+class SpendLedger {
+  constructor(store = {}) {
+    this.usedNonces = store.usedNonces ?? new Set();
+    this.usedDigests = store.usedDigests ?? new Set();
+    this.cumulativeSpend = store.cumulativeSpend ?? new Map();
+    this.cumulativeCapSpend = store.cumulativeCapSpend ?? new Map();
+    this.entries = store.entries ?? new Map();
+    this.heads = store.heads ?? new Map();
+    this.observed = store.observed ?? new Map();
+    this.frozen = store.frozen ?? new Set();
+    this.forks = [];
+    this.recordFork = store.recordFork ? f => store.recordFork(f) : f => this.forks.push(f);
+  }
+
+  getCumulativeSpend(tokenDigest, spendAsset = "attoFIL") {
+    return this.cumulativeSpend.get(`${tokenDigest}:${spendAsset}`) ?? 0n;
+  }
+
+  getCumulativeCapabilitySpend(tokenDigest, capIndex, spendAsset = "attoFIL") {
+    return this.cumulativeCapSpend.get(`${tokenDigest}:cap:${capIndex}:${spendAsset}`) ?? 0n;
+  }
+
+  _checkAndCommitVerifiedInvocation({
+    executorDid,
+    invocationNonce,
+    eip712DigestHex,
+    spendAsset,
+    spendAmountBig,
+    leafNode,
+    invocationResource,
+    invocationAction,
+    invocationToolName,
+    head, countersign
+  }) {
+    if (head) {
+      const { cap_scope_id: id, seq, receipt_hash: hash } = head;
+      const key = id + ":" + seq;
+      const accepted = this.entries.get(key);
+      const existing = accepted ?? this.observed.get(key);
+      // Even with a missing prefix, two verified heads can prove a fork.
+      // A pending proposal to the witness has no such authority.
+      if (existing && existing.receipt_hash !== hash) {
+        if (!countersign) {
+          this.recordFork({ existing, conflicting: head });
+          this.frozen.add(id);
+        }
+        return { ok: false, reason: "budget_chain_fork", existing };
+      }
+      if (accepted) return { ok: false, reason: "replay_invocation_nonce_detected" };
+      if (this.frozen.has(id)) return { ok: false, reason: "budget_scope_frozen" };
+      if (!existing && !countersign) this.observed.set(key, structuredClone(head));
+      const prior = this.heads.get(id);
+      if (seq !== (prior?.seq ?? 0) + 1) {
+        return { ok: false, reason: "budget_chain_gap", decision: "UNESTABLISHED" };
+      }
+      if (head.prev_receipt_hash !== (prior?.receipt_hash ?? null) ||
+          head.prev_cum_spend !== (prior?.cumulative_spend ?? "0")) {
+        return { ok: false, reason: "budget_predecessor_mismatch" };
+      }
+    }
+    const nonceKey = `${executorDid}:${invocationNonce}`;
+    if (!invocationNonce || this.usedNonces.has(nonceKey) || this.usedDigests.has(eip712DigestHex)) {
+      return { ok: false, reason: "replay_invocation_nonce_detected" };
+    }
+
+    const invSpec = {
+      resource: invocationResource,
+      action: invocationAction,
+      toolName: invocationToolName,
+      spendAsset
+    };
+
+    const findAuthorizingCapPath = (node, capIdx) => {
+      const cap = (node.payload.att || [])[capIdx];
+      const cov = doesCapabilityCoverInvocation(cap, invSpec);
+      if (!cov.match) {
+        return { ok: false, reason: cov.reason };
+      }
+      const capKey = `${node.prototype_token_digest}:cap:${capIdx}:${spendAsset}`;
+      const prevCapSpend = this.cumulativeCapSpend.get(capKey) ?? 0n;
+      const nextCapSpend = prevCapSpend + spendAmountBig;
+      if (cov.capSpend.constrained && nextCapSpend > cov.capSpend.maxAmount) {
+        return {
+          ok: false,
+          reason: "cumulative_budget_cap_exceeded",
+          tokenDigest: node.prototype_token_digest,
+          capIndex: capIdx,
+          spendAsset,
+          attemptedCumulativeSpend: nextCapSpend.toString(),
+          maxAllowedSpend: cov.capSpend.maxAmount.toString()
+        };
+      }
+
+      const selfEntry = {
+        tokenDigest: node.prototype_token_digest,
+        capIdx,
+        capKey,
+        nextCapSpend
+      };
+      const parents = Array.isArray(node.verifiedParents) ? node.verifiedParents : [];
+      if (parents.length === 0) {
+        return { ok: true, path: [selfEntry] };
+      }
+
+      let lastBudgetFail = null;
+      for (const parNode of parents) {
+        const pAtt = parNode.payload.att || [];
+        for (let pIdx = 0; pIdx < pAtt.length; pIdx++) {
+          if (!checkCapabilityAttenuation(pAtt[pIdx], cap).ok) continue;
+          const sub = findAuthorizingCapPath(parNode, pIdx);
+          if (sub.ok) {
+            return { ok: true, path: [selfEntry, ...sub.path] };
+          }
+          if (sub.reason === "cumulative_budget_cap_exceeded") {
+            lastBudgetFail = sub;
+          }
+        }
+      }
+      return lastBudgetFail || { ok: false, reason: "no_authorizing_parent_capability_path" };
+    };
+
+    const leafAtt = leafNode.payload.att || [];
+    let chosenPath = null;
+    let lastBudgetError = null;
+    for (let i = 0; i < leafAtt.length; i++) {
+      const cov = doesCapabilityCoverInvocation(leafAtt[i], invSpec);
+      if (!cov.match) continue;
+      const candidate = findAuthorizingCapPath(leafNode, i);
+      if (candidate.ok) {
+        chosenPath = candidate.path;
+        break;
+      }
+      if (candidate.reason === "cumulative_budget_cap_exceeded") {
+        lastBudgetError = candidate;
+      }
+    }
+
+    if (!chosenPath) {
+      return lastBudgetError || { ok: false, reason: "cumulative_budget_cap_exceeded" };
+    }
+
+    // All rejection paths precede admission. The DB commits or rolls back the
+    // signed head, replay keys and every ancestor debit as one unit.
+    if (head) {
+      if (countersign) head.checkpoint = countersign(head);
+      const key = head.cap_scope_id + ":" + head.seq;
+      this.entries.set(key, structuredClone(head));
+      this.observed.delete(key);
+      this.heads.set(head.cap_scope_id, structuredClone(head));
+    }
+    this.usedNonces.add(nonceKey);
+    this.usedDigests.add(eip712DigestHex);
+    const debitedTokens = new Set();
+    for (const step of chosenPath) {
+      this.cumulativeCapSpend.set(step.capKey, step.nextCapSpend);
+      if (!debitedTokens.has(step.tokenDigest)) {
+        debitedTokens.add(step.tokenDigest);
+        const tokKey = `${step.tokenDigest}:${spendAsset}`;
+        this.cumulativeSpend.set(tokKey, (this.cumulativeSpend.get(tokKey) ?? 0n) + spendAmountBig);
+      }
+    }
+    return { ok: true, authorizedPath: chosenPath };
+  }
+
+}
+
+function requireThat(ok, code) {
+  if (!ok) throw new Error(code);
+}
+
+function amount(raw) {
+  if (typeof raw === "bigint") raw = String(raw);
+  if (typeof raw === "number" && Number.isSafeInteger(raw) && !Object.is(raw, -0)) raw = String(raw);
+  requireThat(typeof raw === "string" && /^(0|[1-9][0-9]{0,77})$/.test(raw) &&
+    BigInt(raw) <= MAX_UINT256, "invalid_spend_integer");
+  return BigInt(raw);
+}
+
+function checkLeaf(leaf, spec, spend) {
+  if (typeof spec.spendAsset !== "string" ||
+      ![spec.toolName, spec.action, spec.resource].every(v => typeof v === "string" && v.isWellFormed())) {
+    return "invalid_invocation_fields";
+  }
+  let reason = "invocation_outside_granted_resource_or_action";
+  for (const cap of leaf.payload.att) {
+    const cover = doesCapabilityCoverInvocation(cap, spec);
+    if (!cover.match) {
+      if (cover.reason !== "invocation_outside_granted_resource_or_action") reason = cover.reason;
+    } else if (cover.capSpend.constrained && spend > cover.capSpend.maxAmount) {
+      reason = "unauthorized_spend_escalation";
+    } else return null;
+  }
+  return reason;
+}
+
+function invocationPolicy(leaf, receipt, decodeDid, expectedBudgetScopeId, revokedKeyIds) {
+  const inv = receipt.invocation;
+  requireThat(typeof inv.nonce === "string" && inv.nonce.isWellFormed() && inv.nonce.length > 0,
+    "missing_or_invalid_invocation_nonce");
+  const spendAsset = inv.spend_asset === undefined ? "attoFIL" : inv.spend_asset;
+  requireThat(typeof spendAsset === "string" && Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset),
+    "unsupported_spend_asset");
+  const asset = SUPPORTED_SPEND_ASSETS[spendAsset];
+  requireThat((inv.spend_asset_kind === undefined || inv.spend_asset_kind === asset.kind) &&
+    (inv.spend_chain_id === undefined || inv.spend_chain_id === asset.chainId) &&
+    (inv.spend_decimals === undefined || inv.spend_decimals === asset.decimals) &&
+    (spendAsset === "attoFIL" || inv.spend_atto_fil === undefined),
+    "inconsistent_invocation_spend_metadata");
+  const raw = inv.spend_amount === undefined ? inv.spend_atto_fil : inv.spend_amount;
+  const spendBig = amount(raw);
+  if (inv.spend_atto_fil !== undefined) {
+    requireThat(amount(inv.spend_atto_fil) === spendBig, "conflicting_spend_amount_fields");
+  }
+  const rejection = checkLeaf(leaf, {
+    resource: inv.resource, action: inv.action, toolName: inv.tool_name, spendAsset
+  }, spendBig);
+  if (rejection) throw new Error(rejection);
+  const contract = contractFor(leaf, decodeDid);
+  checkBudgetPins(leaf, contract, expectedBudgetScopeId, revokedKeyIds);
+  validateChain(contract, receipt.budget_chain, spendBig);
+  return { contract, spendAsset, spendBig };
+}
+
+function exact(obj, names) {
+  return obj && typeof obj === "object" && !Array.isArray(obj) &&
+    Object.keys(obj).length === names.length && names.every(n => Object.hasOwn(obj, n));
+}
+
+// The signed root determines whether a chain is mandatory. No receipt flag
+// may opt out. A budgeted proof has exactly one debit path, at any depth for
+// shared pools. Legacy DAGs retain their existing existential path search.
+function contractFor(leaf, decodeDid, issuingRoot = false) {
+  const nodes = [];
+  function walk(n) {
+    nodes.push(n);
+    for (const p of n.verifiedParents) walk(p);
+  }
+  walk(leaf);
+  if (!nodes.some(n => n.payload.att.some(c => c.nb &&
+      ("budget" in c.nb || "slice_id" in c.nb)))) return null;
+  requireThat(nodes.every(n => n.payload.att.length === 1 && n.verifiedParents.length <= 1),
+    "ambiguous_budget_path");
+  const root = nodes.at(-1);
+  const grant = root.payload.att[0].nb;
+  const policy = grant?.budget;
+  requireThat(policy && grant.slice_id === undefined &&
+    nodes.slice(0, -1).every(n => n.payload.att[0].nb?.budget === undefined),
+    "budget_must_be_root_signed");
+  const caps = nodes.map(n => extractCapabilitySpendPolicy(n.payload.att[0].nb));
+  requireThat(caps.every(c => c.constrained && c.spendAsset === caps.at(-1).spendAsset),
+    "missing_or_invalid_budget_cap");
+  const id = root.prototype_token_digest;
+  if (policy.mode === "shared") {
+    requireThat(exact(policy, ["mode", "budget_witness_did"]) &&
+      nodes.every(n => n.payload.att[0].nb.slice_id === undefined), "invalid_shared_contract");
+    decodeDid(policy.budget_witness_did);
+    return { mode: "shared", id, rootToken: root.token, limit: caps.at(-1).maxAmount, witness: policy.budget_witness_did };
+  }
+  requireThat(policy.mode === "offline" && exact(policy, ["mode", "slices"]) &&
+    Array.isArray(policy.slices) && policy.slices.length > 0, "invalid_offline_contract");
+  const ids = new Set();
+  let total = 0n;
+  for (const s of policy.slices) {
+    requireThat(exact(s, ["id", "writer_did", "maxSpendAmount"]) &&
+      typeof s.id === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(s.id) && !ids.has(s.id),
+      "invalid_or_duplicate_slice");
+    ids.add(s.id);
+    decodeDid(s.writer_did);
+    total += amount(s.maxSpendAmount);
+  }
+  requireThat(total <= caps.at(-1).maxAmount, "offline_allocation_exceeds_parent");
+  if (issuingRoot) return;
+  // The parent is allocation-only. Reissuing a child never mints a new slice.
+  requireThat(nodes.length === 2, "offline_requires_direct_slice");
+  const slice = policy.slices.find(s => s.id === leaf.payload.att[0].nb.slice_id);
+  requireThat(slice && slice.writer_did === leaf.payload.aud &&
+    caps[0].maxAmount === amount(slice.maxSpendAmount), "unauthorized_slice_or_writer");
+  return { mode: "offline", id: id + ":slice:" + slice.id, limit: caps[0].maxAmount };
+}
+
+// A caller migrating a signer from legacy receipts can require an exact grant.
+// The pin, witness revocations and issuer trust must come from outside the file.
+function checkBudgetPins(leaf, contract, expectedBudgetScopeId, revokedKeyIds) {
+  requireThat(expectedBudgetScopeId === null || (typeof expectedBudgetScopeId === "string" &&
+    contract?.id === expectedBudgetScopeId), "budget_scope_pin_mismatch");
+  requireThat(Array.isArray(revokedKeyIds), "invalid_revocation_list");
+  if (revokedKeyIds.length) {
+    function revoked(n) {
+      return revokedKeyIds.includes(n.payload.iss) || revokedKeyIds.includes(n.payload.aud) ||
+        n.verifiedParents.some(revoked);
+    }
+    requireThat(!revoked(leaf) && !revokedKeyIds.includes(contract?.witness), "signer_revoked");
+  }
+}
+
+function makeChain(contract, previous, spend, negativeVector) {
+  requireThat(!previous || previous.cap_scope_id === contract.id, "budget_scope_mismatch");
+  const prev = previous ? previous.cumulative_spend : "0";
+  const chain = {
+    cap_scope_id: contract.id, seq: previous ? previous.seq + 1 : 1,
+    prev_receipt_hash: previous ? previous.receipt_hash : null,
+    prev_cum_spend: prev, spend_amount: String(spend), next_cum_spend: String(amount(prev) + spend)
+  };
+  if (!negativeVector) validateChain(contract, chain, spend);
+  return chain;
+}
+
+function validateChain(contract, c, spend) {
+  if (!contract) {
+    requireThat(c === undefined, "unexpected_budget_chain");
+    return;
+  }
+  requireThat(exact(c, ["cap_scope_id", "seq", "prev_receipt_hash", "prev_cum_spend",
+    "spend_amount", "next_cum_spend"]) && c.cap_scope_id === contract.id &&
+    Number.isSafeInteger(c.seq) && c.seq > 0 && typeof c.prev_cum_spend === "string" &&
+    (c.seq === 1 ? c.prev_receipt_hash === null && c.prev_cum_spend === "0" :
+      typeof c.prev_receipt_hash === "string" && /^[a-f0-9]{64}$/.test(c.prev_receipt_hash)) &&
+    c.spend_amount === String(spend) && c.next_cum_spend === String(amount(c.prev_cum_spend) + spend),
+    "invalid_budget_chain");
+  requireThat(amount(c.next_cum_spend) <= contract.limit, "cumulative_budget_cap_exceeded");
+}
+
+function signingFields(digest, wa, chain) {
+  return chain === undefined
+    ? ["sacp.ucan.receipt.ed25519.v1", digest, wa]
+    : ["sacp.ucan.receipt.ed25519.v2", digest, wa, chain];
+}
+
+function checkpointFields(c) {
+  return ["sacp.budget.checkpoint.v1", c.cap_scope_id, c.seq, c.receipt_hash, c.cumulative_spend];
+}
+
+function matchCheckpoint(c, id, head = null) {
+  requireThat(exact(c, ["cap_scope_id", "seq", "receipt_hash", "cumulative_spend", "signature"]) &&
+    c.cap_scope_id === id && Number.isSafeInteger(c.seq) && c.seq > 0 &&
+    typeof c.receipt_hash === "string" && /^[0-9a-f]{64}$/.test(c.receipt_hash) &&
+    typeof c.signature === "string" && typeof c.cumulative_spend === "string" &&
+    (!head || (c.seq === head.seq && c.receipt_hash === head.receipt_hash &&
+    c.cumulative_spend === head.cumulative_spend)), "budget_checkpoint_mismatch");
+  amount(c.cumulative_spend);
+}
+
+function isConflict(a, b) {
+  return a.cap_scope_id === b.cap_scope_id && a.seq === b.seq &&
+    (a.receipt_hash !== b.receipt_hash || a.cumulative_spend !== b.cumulative_spend);
+}
+
+// Called only after signature, trust, time, caveat and checkpoint checks.
+function admit({ leaf, receipt, spendAsset, spendBig, contract, hash, ledger, countersign }) {
+  const c = receipt.budget_chain;
+  const cp = receipt.budget_checkpoint;
+  if (contract?.mode !== "shared") {
+    requireThat(cp === undefined && !countersign, "unexpected_budget_checkpoint");
+  } else if (cp === undefined && !countersign) {
+    return { valid: false, decision: "UNESTABLISHED", reason: "missing_budget_checkpoint",
+      budgetStatus: "UNESTABLISHED" };
+  }
+  const head = c && {
+    cap_scope_id: c.cap_scope_id, seq: c.seq, receipt_hash: hash, cumulative_spend: c.next_cum_spend,
+    prev_receipt_hash: c.prev_receipt_hash, prev_cum_spend: c.prev_cum_spend,
+    ...(cp && { checkpoint: cp })
+  };
+  if (!ledger && contract?.mode === "offline" && head.seq !== 1) {
+    return { valid: false, decision: "UNESTABLISHED", reason: "budget_chain_gap",
+      budgetStatus: "UNESTABLISHED" };
+  }
+  if (ledger) {
+    const inv = receipt.invocation;
+    const r = ledger._checkAndCommitVerifiedInvocation({
+      executorDid: receipt.executor_did, invocationNonce: inv.nonce,
+      eip712DigestHex: receipt.eip712.digest, spendAsset, spendAmountBig: spendBig, leafNode: leaf,
+      invocationResource: inv.resource, invocationAction: inv.action, invocationToolName: inv.tool_name,
+      head, countersign
+    });
+    if (!r.ok) {
+      const decision = r.decision ?? "DENY";
+      return { valid: false, decision, budgetStatus: decision, reason: r.reason,
+        ...(r.existing?.checkpoint && cp && {
+          equivocation: { rootToken: contract.rootToken, checkpoints: [r.existing.checkpoint, cp] }
+        }) };
+    }
+  }
+  return {
+    budgetStatus: contract?.mode === "shared" ? "WITNESSED" : contract ? "OFFLINE_SLICE" :
+      ledger ? "LEGACY_LOCAL" : "LEGACY_STATELESS",
+    ...(head && { budgetHead: head })
+  };
+}
+// END INLINE BUDGET POLICY
+
+    class ExecutionBudgetLedger extends SpendLedger {
+      verifyAndCommit(args) {
+        return window.verifyFilecoinUcanReceipt({ ...args, budgetLedger: this });
+      }
+    }
+    window.ExecutionBudgetLedger = ExecutionBudgetLedger;
     const P256_CURVE_ORDER_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
     const P256_HALF_ORDER_N = P256_CURVE_ORDER_N >> 1n;
     const textEncoder = new TextEncoder();
@@ -1007,61 +1533,6 @@
     }
     window.sacpComputeEip712Digest = computeEip712Digest;
 
-    function hasPathTraversal(uriStr) {
-      if (typeof uriStr !== "string" || !uriStr.length || uriStr.includes("..")) return true;
-      try { return decodeURIComponent(uriStr).includes(".."); } catch { return true; }
-    }
-
-    function checkResourceScopeMatch(grantedWith, targetWith) {
-      if (hasPathTraversal(grantedWith) || hasPathTraversal(targetWith)) return false;
-      if (grantedWith === "*") return true;
-      if (grantedWith.endsWith("/*")) {
-        const base = grantedWith.slice(0, -2);
-        return targetWith === base || targetWith === grantedWith || targetWith.startsWith(base + "/");
-      }
-      return targetWith === grantedWith;
-    }
-
-    function extractCapabilitySpendPolicy(nb = {}) {
-      const hasAtto = nb.maxSpendAttoFil !== undefined;
-      const hasGen = nb.maxSpendAmount !== undefined;
-      if (!hasAtto && !hasGen) return { constrained: false, spendAsset: nb.spendAsset || null, maxAmount: null };
-      const spendAsset = nb.spendAsset || "attoFIL";
-      if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) return { invalid: true, reason: "unsupported_capability_spend_asset" };
-      if (hasAtto && spendAsset !== "attoFIL") return { invalid: true, reason: "conflicting_attofil_cap_and_spend_asset" };
-      let maxAmount;
-      try { maxAmount = BigInt(hasGen ? nb.maxSpendAmount : nb.maxSpendAttoFil); } catch { return { invalid: true, reason: "invalid_capability_max_spend" }; }
-      if (maxAmount < 0n || maxAmount > MAX_UINT256) return { invalid: true, reason: "capability_max_spend_out_of_range" };
-      return { constrained: true, spendAsset, maxAmount };
-    }
-
-    function checkCapabilityAttenuation(parentCap, childCap) {
-      if (!parentCap || !childCap) return { ok: false, reason: "missing_capability" };
-      if (!checkResourceScopeMatch(parentCap.with, childCap.with)) return { ok: false, reason: "resource_scope_or_traversal_escalation" };
-      if (parentCap.can !== "*" && childCap.can !== parentCap.can) return { ok: false, reason: "capability_action_escalation" };
-      const pNb = parentCap.nb || {};
-      const cNb = childCap.nb || {};
-      if (Array.isArray(pNb.allowedTools)) {
-        if (!Array.isArray(cNb.allowedTools) || cNb.allowedTools.some(t => !pNb.allowedTools.includes(t))) {
-          return { ok: false, reason: "unauthorized_tool_escalation_in_delegation" };
-        }
-      }
-      const pSpend = extractCapabilitySpendPolicy(pNb);
-      const cSpend = extractCapabilitySpendPolicy(cNb);
-      if (pSpend.invalid) return { ok: false, reason: pSpend.reason };
-      if (cSpend.invalid) return { ok: false, reason: cSpend.reason };
-      if (pSpend.spendAsset && cSpend.spendAsset && pSpend.spendAsset !== cSpend.spendAsset) {
-        return { ok: false, reason: "spend_asset_mismatch_in_delegation" };
-      }
-      if (pSpend.constrained) {
-        if (!cSpend.constrained || cSpend.spendAsset !== pSpend.spendAsset) {
-          return { ok: false, reason: "missing_or_invalid_spend_attenuation" };
-        }
-        if (cSpend.maxAmount > pSpend.maxAmount) return { ok: false, reason: "unauthorized_spend_escalation_in_delegation" };
-      }
-      return { ok: true };
-    }
-
     async function computeWebAuthnJwkSha256(jwk) {
       if (!jwk || jwk.kty !== "EC" || jwk.crv !== "P-256" || !jwk.x || !jwk.y) {
         throw new Error("Invalid WebAuthn JWK");
@@ -1084,11 +1555,12 @@
     }
 
     async function verifySingleUcanJwt(token) {
-      const parts = String(token).split(".");
-      if (parts.length !== 3) throw new Error("malformed_ucan");
+      const parts = typeof token === "string" ? token.split(".") : [];
+      if (parts.length !== 3 || parts.some(p => !p || bytesToB64u(b64uToBytes(p)) !== p)) throw new Error("malformed_ucan");
       const header = JSON.parse(textDecoder.decode(b64uToBytes(parts[0])));
       if (header.alg !== "EdDSA" || header.typ !== "JWT") throw new Error("unsupported_ucan_alg");
       const payload = JSON.parse(textDecoder.decode(b64uToBytes(parts[1])));
+      if (payload.prf !== undefined && !Array.isArray(payload.prf)) throw new Error("invalid_ucan_proofs");
 
       const issDid = decodeDidKeyEd25519(payload.iss);
       if (payload.iss_pub_x !== undefined && payload.iss_pub_x !== issDid.publicKeyX) {
@@ -1099,7 +1571,7 @@
       const ok = await verifyEd25519Bytes(issDid.publicKeyX, textEncoder.encode(parts[0] + "." + parts[1]), b64uToBytes(parts[2]));
       if (!ok) throw new Error("invalid_ucan_sig");
       const prototype_token_digest = "sha256:" + (await sha256Hex(textEncoder.encode(token)));
-      return { header, payload, issPublicKeyX: issDid.publicKeyX, prototype_token_digest };
+      return { token, header, payload, issPublicKeyX: issDid.publicKeyX, prototype_token_digest };
     }
 
     window.verifyFilecoinUcanReceipt = async function verifyFilecoinUcanReceipt({
@@ -1110,7 +1582,10 @@
       expectedRpId = "sacp.freelifeai.local",
       expectedOrigin = "https://sacp.freelifeai.local",
       evalUnixSeconds = Math.floor(Date.now() / 1000),
-      requireUserVerification = false
+      requireUserVerification = false,
+      budgetLedger = null,
+      expectedBudgetScopeId = null,
+      revokedKeyIds = []
     }) {
       try {
         if (!receipt || !receipt.invocation || !receipt.eip712) {
@@ -1172,6 +1647,7 @@
             if (node.payload.iss !== trustedRootDid || node.issPublicKeyX !== rootDidDecoded.publicKeyX) {
               return { ok: false, reason: "untrusted_root" };
             }
+            node.verifiedParents = [];
             rootNodes.push(node);
             return { ok: true };
           }
@@ -1191,6 +1667,7 @@
             verifiedParents.push(par);
           }
 
+          node.verifiedParents = verifiedParents;
           for (const cCap of node.payload.att) {
             const matchedParent = verifiedParents.some(par =>
               (par.payload.att || []).some(pCap => checkCapabilityAttenuation(pCap, cCap).ok)
@@ -1209,76 +1686,13 @@
         if (!dagRes.ok) return { valid: false, decision: "DENY", reason: dagRes.reason };
 
         const inv = receipt.invocation;
-        if (typeof inv.nonce !== "string" || inv.nonce.length === 0) {
-          return { valid: false, decision: "DENY", reason: "missing_or_invalid_invocation_nonce" };
-        }
-        const spendAsset = inv.spend_asset || "attoFIL";
-        if (!Object.hasOwn(SUPPORTED_SPEND_ASSETS, spendAsset)) {
-          return { valid: false, decision: "DENY", reason: "unsupported_spend_asset" };
-        }
-        const assetMeta = SUPPORTED_SPEND_ASSETS[spendAsset];
-        if (
-          (inv.spend_asset_kind !== undefined && inv.spend_asset_kind !== assetMeta.kind) ||
-          (inv.spend_chain_id !== undefined && inv.spend_chain_id !== assetMeta.chainId) ||
-          (inv.spend_decimals !== undefined && inv.spend_decimals !== assetMeta.decimals) ||
-          (spendAsset !== "attoFIL" && inv.spend_atto_fil !== undefined)
-        ) {
-          return { valid: false, decision: "DENY", reason: "inconsistent_invocation_spend_metadata" };
-        }
-        if (
-          spendAsset === "attoFIL" &&
-          inv.spend_amount !== undefined &&
-          inv.spend_atto_fil !== undefined &&
-          String(inv.spend_amount) !== String(inv.spend_atto_fil)
-        ) {
-          return { valid: false, decision: "DENY", reason: "conflicting_spend_amount_fields" };
-        }
-
-        const rawSpend = inv.spend_amount !== undefined ? inv.spend_amount : inv.spend_atto_fil;
-        let spendBig;
+        let policy;
         try {
-          if (rawSpend === undefined || rawSpend === null || typeof rawSpend === "boolean") {
-            return { valid: false, decision: "DENY", reason: "invalid_spend" };
-          }
-          if (typeof rawSpend === "number" && (!Number.isSafeInteger(rawSpend) || Object.is(rawSpend, -0))) {
-            return { valid: false, decision: "DENY", reason: "invalid_spend" };
-          }
-          const decStr = String(rawSpend);
-          if (!/^[0-9]+$/.test(decStr)) {
-            return { valid: false, decision: "DENY", reason: "invalid_spend" };
-          }
-          spendBig = BigInt(decStr);
-          if (decStr !== spendBig.toString()) {
-            return { valid: false, decision: "DENY", reason: "invalid_spend" };
-          }
-        } catch {
-          return { valid: false, decision: "DENY", reason: "invalid_spend" };
+          policy = invocationPolicy(leaf, receipt, decodeDidKeyEd25519, expectedBudgetScopeId, revokedKeyIds);
+        } catch (err) {
+          return { valid: false, decision: "DENY", reason: err.message };
         }
-        if (spendBig < 0n || spendBig > MAX_UINT256) {
-          return { valid: false, decision: "DENY", reason: "negative_or_overflow_spend_forbidden" };
-        }
-
-        const matchingCaps = (leaf.payload.att || []).filter(a =>
-          checkResourceScopeMatch(a.with, inv.resource) &&
-          (a.can === "*" || a.can === inv.action)
-        );
-        if (!matchingCaps.length) {
-          return { valid: false, decision: "DENY", reason: "invocation_outside_granted_resource_or_action" };
-        }
-
-        let failReason = "caveat_rejected";
-        const satisfied = matchingCaps.find(cap => {
-          if (Array.isArray(cap.nb?.allowedTools) && !cap.nb.allowedTools.includes(inv.tool_name)) {
-            failReason = "unauthorized_tool_invocation";
-            return false;
-          }
-          const pol = extractCapabilitySpendPolicy(cap.nb || {});
-          if (pol.invalid) { failReason = pol.reason; return false; }
-          if (pol.spendAsset && pol.spendAsset !== spendAsset) { failReason = "spend_asset_mismatch"; return false; }
-          if (pol.constrained && spendBig > pol.maxAmount) { failReason = "unauthorized_spend_escalation"; return false; }
-          return true;
-        });
-        if (!satisfied) return { valid: false, decision: "DENY", reason: failReason };
+        const { contract, spendAsset, spendBig } = policy;
 
         const recomputedEip712 = computeEip712Digest({
           tokenDigest: leaf.prototype_token_digest,
@@ -1347,12 +1761,12 @@
           return { valid: false, decision: "DENY", reason: "tampered_webauthn_assertion_digest_binding" };
         }
 
-        const edPreimage = encodeCanonicalCbor([
-          "sacp.ucan.receipt.ed25519.v1",
-          expectedDigestHex,
-          actualWaAssertionSha
-        ]);
-        const edOk = await verifyEd25519Bytes(execDid.publicKeyX, edPreimage, b64uToBytes(receipt.ed25519_eip712_sig_b64u));
+        const edPreimage = encodeCanonicalCbor(signingFields(
+          expectedDigestHex, actualWaAssertionSha, receipt.budget_chain
+        ));
+        const sig = b64uToBytes(receipt.ed25519_eip712_sig_b64u);
+        const edOk = bytesToB64u(sig) === receipt.ed25519_eip712_sig_b64u &&
+          await verifyEd25519Bytes(execDid.publicKeyX, edPreimage, sig);
         if (!edOk) return { valid: false, decision: "DENY", reason: "ed25519_receipt_sig_invalid" };
 
         let webauthnVerified = false;
@@ -1412,11 +1826,30 @@
           webauthnVerified = true;
         }
 
+        const hash = contract && await sha256Hex(encodeCanonicalCbor([
+          "sacp.budget.receipt.v1", edPreimage, sig
+        ]));
+        const cp = receipt.budget_checkpoint;
+        if (contract?.mode === "shared" && cp !== undefined) {
+          matchCheckpoint(cp, contract.id, {
+            seq: receipt.budget_chain.seq, receipt_hash: hash, cumulative_spend: receipt.budget_chain.next_cum_spend
+          });
+          const key = decodeDidKeyEd25519(contract.witness);
+          const signature = b64uToBytes(cp.signature);
+          if (bytesToB64u(signature) !== cp.signature ||
+              !await verifyEd25519Bytes(key.publicKeyX, encodeCanonicalCbor(checkpointFields(cp)), signature)) {
+            return { valid: false, decision: "DENY", reason: "invalid_budget_witness_signature" };
+          }
+        }
+        const budget = admit({ leaf, receipt, spendAsset, spendBig, contract, hash, ledger: budgetLedger });
+        if (budget.decision) return budget;
         return {
+          ...budget,
           valid: true,
           decision: "ALLOW",
           reason: webauthnVerified ? "ucan_eip712_and_webauthn_verified" : "ucan_eip712_verified_no_webauthn",
-          verificationScope: "stateless_signature_and_caveat_verification",
+          verificationScope: budgetLedger ? "ordered_ledger" :
+            contract ? "signed_budget" : "stateless_signature_and_caveat_verification",
           tokenFormat: UCAN_PROTOTYPE_TOKEN_FORMAT,
           prototypeTokenDigest: leaf.prototype_token_digest,
           webauthnVerified
@@ -1562,51 +1995,129 @@ function timestampMs(value) {
       };
     };
 
-    // Interactive File Picker (reads UI trustBundle, expectedHeadHash, requestedUse, constraints, evalTime)
-    document.getElementById("file-in").addEventListener("change", async ev => {
-      const f = ev.target.files?.[0];
-      if (!f) return;
-      const buf = new Uint8Array(await f.arrayBuffer());
-      const rawTrust = document.getElementById("trust-bundle-in").value.trim();
-      let trustBundle = null;
-      if (rawTrust) {
-        try {
-          trustBundle = JSON.parse(rawTrust);
-        } catch (err) {
-          document.getElementById("out").textContent = JSON.stringify({
-            valid: false,
-            decision: "DENY",
-            reason: "invalid_trust_bundle_json:" + err.message
-          }, null, 2);
-          return;
-        }
+    // The trust inputs belong to the verifier. Never import pins from proof files.
+    const field = id => document.getElementById(id);
+    const deny = reason => ({ valid: false, decision: "DENY", reason });
+    function readOptions() {
+      const raw = field("trust-bundle-in").value.trim();
+      const trustBundle = raw ? JSON.parse(raw) : null;
+      const root = field("trusted-root-in").value.trim();
+      if (root && trustBundle?.trustedRootDid && root !== trustBundle.trustedRootDid) {
+        throw new Error("conflicting_trusted_root_did");
       }
-      const expectedHeadHash = document.getElementById("expected-head-in").value.trim() || null;
-      const requestedUse = document.getElementById("requested-use-in").value;
-      const satisfiedConstraints = document.getElementById("constraints-in").value
-        .split(",")
-        .map(s => s.trim())
-        .filter(Boolean);
-      const rawEvalTime = document.getElementById("eval-time-in").value.trim();
-      const evaluationTimeIso = rawEvalTime || new Date().toISOString();
+      const evaluationTimeIso = field("eval-time-in").value.trim() || new Date().toISOString();
+      const time = Date.parse(evaluationTimeIso);
+      if (!Number.isFinite(time)) throw new Error("invalid_evaluation_time");
+      if (trustBundle?.expiresAtIso !== undefined && !(time < Date.parse(trustBundle.expiresAtIso))) {
+        throw new Error("expired_trust_or_revocation_bundle");
+      }
+      if (trustBundle?.revokedKeyIds !== undefined && !Array.isArray(trustBundle.revokedKeyIds)) {
+        throw new Error("invalid_revocation_list");
+      }
+      return {
+        trustBundle, evaluationTimeIso,
+        trustedRootDid: root || trustBundle?.trustedRootDid,
+        evalUnixSeconds: Math.floor(time / 1000),
+        expectedHeadHash: field("expected-head-in").value.trim() || null,
+        requestedUse: field("requested-use-in").value,
+        satisfiedConstraints: field("constraints-in").value.split(",").map(s => s.trim()).filter(Boolean)
+      };
+    }
 
-      const res = await window.verifySacpJumbfHex({
-        jumbfHex: bytesToHex(buf),
-        trustBundle,
-        requestedUse,
-        satisfiedConstraints,
-        evaluationTimeIso,
-        expectedHeadHash
-      });
-      const display = { ...res };
-      if (res.valid && !res.headChecked) display.headNotice = "Head unchecked. No exact pin supplied.";
-      if (res.valid && res.capsule?.capsule_kind === "sacp.tombstone.v1") {
-        display.redactionNotice = "This verifies the deletion receipt. The original capsule and its signing time remain unverified.";
+    async function checkReceipt(receipt, opts, budgetLedger) {
+      if (receipt?.schema !== "filecoin.propgf.rfp3.ucan_execution_receipt.v2") {
+        return deny("invalid_or_missing_receipt");
       }
-      document.getElementById("out").textContent = JSON.stringify(display, null, 2);
+      const { trustBundle, trustedRootDid, evalUnixSeconds } = opts;
+      const revoked = trustBundle?.revokedKeyIds || [];
+      if (revoked.includes(trustedRootDid) || revoked.includes(receipt.executor_did)) {
+        return deny("signer_revoked");
+      }
+      return window.verifyFilecoinUcanReceipt({
+        receipt, trustedRootDid, evalUnixSeconds, budgetLedger, revokedKeyIds: revoked,
+        expectedBudgetScopeId: trustBundle?.expectedBudgetScopeId,
+        trustedWebAuthnPublicKeyJwk: trustBundle?.trustedWebAuthnPublicKeyJwk,
+        requireUserVerification: trustBundle?.requireUserVerification
+      });
+    }
+
+    async function checkEnvelope(bytes, opts, ledger) {
+      const res = await window.verifySacpJumbfHex({ ...opts, jumbfHex: bytesToHex(bytes) });
+      if (!res.valid) return res;
+      const { capsule, signerKid, jumbfSha256 } = res;
+      if (capsule.adapter === "filecoin.propgf.rfp3.v2") {
+        if (capsule.receipt?.executor_did !== signerKid) return deny("receipt_executor_mismatch");
+        if (await sha256Hex(encodeCanonicalCbor(capsule.receipt)) !== res.dagNodeHash) {
+          return deny("receipt_commitment_mismatch");
+        }
+        const result = await checkReceipt(capsule.receipt, opts, ledger);
+        return { ...result, jumbfSha256, signerKid, headChecked: res.headChecked };
+      }
+      if (Object.hasOwn(capsule, "receipt") || Object.hasOwn(capsule, "ucan_token") ||
+          String(capsule.adapter).startsWith("filecoin.propgf.")) {
+        return deny("invalid_or_missing_receipt_adapter");
+      }
+      if (!res.headChecked) res.headNotice = "Head unchecked. No exact pin supplied.";
+      if (capsule.capsule_kind === "sacp.tombstone.v1") {
+        res.redactionNotice = "This verifies the deletion receipt. The original capsule and its signing time remain unverified.";
+      }
+      return res;
+    }
+
+    async function verifySelection(files) {
+      const opts = readOptions();
+      const ledger = new ExecutionBudgetLedger();
+      const results = [];
+      for (const file of files) {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        if (!file.name.toLowerCase().endsWith(".json") && file.type !== "application/json") {
+          results.push(await checkEnvelope(bytes, opts, ledger));
+          continue;
+        }
+        if (opts.expectedHeadHash) return deny("raw_receipt_has_no_jumbf_head");
+        const parsed = JSON.parse(textDecoder.decode(bytes));
+        const list = Array.isArray(parsed) ? parsed : parsed?.receipts;
+        if (!Array.isArray(list) || list.length === 0) return deny("invalid_receipt_bundle");
+        for (const receipt of list) results.push(await checkReceipt(receipt, opts, ledger));
+      }
+      if (results.length === 1) return results[0];
+      const failure = results.find(r => r.decision === "DENY") || results.find(r => !r.valid);
+      return {
+        valid: !failure,
+        decision: failure?.decision || "ALLOW",
+        reason: failure?.reason || "selection_verified_in_order",
+        failedItem: failure && results.indexOf(failure) + 1,
+        budgetStatus: failure?.budgetStatus,
+        equivocation: results.find(r => r.equivocation)?.equivocation,
+        items: results.map(({ valid, reason, budgetStatus, jumbfSha256 }, i) =>
+          ({ item: i + 1, valid, reason, budgetStatus, jumbfSha256 }))
+      };
+    }
+
+    // A late read from a previous selection must never overwrite the current verdict.
+    let displaySerial = 0;
+    document.querySelector(".controls").addEventListener("input", () => {
+      ++displaySerial;
+      delete field("out").dataset.decision;
+      field("out").textContent = "Settings changed. Select the files to verify again.";
+    });
+    field("file-in").addEventListener("change", async ev => {
+      const files = Array.from(ev.target.files);
+      if (!files.length) return;
+      const serial = ++displaySerial;
+      ev.target.value = "";
+      delete field("out").dataset.decision;
+      field("out").textContent = "Checking…";
+      const display = await verifySelection(files).catch(err => deny("invalid_input:" + err.message));
+      if (serial === displaySerial) {
+        field("out").dataset.decision = display.decision;
+        field("out").textContent = JSON.stringify(display, (_, v) => typeof v === "bigint" ? String(v) : v, 2);
+      }
     });
 
     window.runBuiltInSelfCheck = async function runBuiltInSelfCheck() {
+      const serial = ++displaySerial;
+      delete field("out").dataset.decision;
       const kp = await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"]);
       const pubJwk = await crypto.subtle.exportKey("jwk", kp.publicKey);
       const didKey = encodeDidKeyEd25519(pubJwk.x);
@@ -1682,7 +2193,7 @@ function timestampMs(value) {
         inferenceCheck: allowInf,
         trainingProhibitionCheck: denyTrain
       };
-      document.getElementById("out").textContent = JSON.stringify(resultObj, null, 2);
+      if (serial === displaySerial) field("out").textContent = JSON.stringify(resultObj, null, 2);
       return resultObj;
     };
   </script>

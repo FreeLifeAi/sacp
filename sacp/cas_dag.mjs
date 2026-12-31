@@ -8,6 +8,7 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import { cborSha256Hex, decodeCbor, encodeCanonicalCbor } from "./cbor.mjs";
 import { packSacpJumbf, parseSacpJumbf, sha256Hex, verifySacpJumbf } from "./jumbf.mjs";
+import { ExecutionBudgetLedger, verifyUcanExecutionReceipt } from "./adapters/filecoin_ucan.mjs";
 
 export class CasConflictError extends Error {
   constructor({ streamId, expectedHead, actualHead, forkId }) {
@@ -282,6 +283,45 @@ function readStoredOrigin(row) {
   return envelopeOrigin(cap, digest);
 }
 
+// The verifier and SQLite share one admission algorithm. Reads touch only the
+// submitted capability path. Preserve uint256 precision even above SQLite INT64.
+function budgetStore(db, recordFork) {
+  const read = db.prepare("SELECT value FROM budget_state WHERE kind = ? AND key = ?");
+  const insert = db.prepare("INSERT INTO budget_state(kind,key,value) VALUES (?,?,?)");
+  const update = db.prepare(`
+    INSERT INTO budget_state(kind,key,value) VALUES (?,?,?)
+    ON CONFLICT(kind,key) DO UPDATE SET value = excluded.value
+  `);
+  const seen = kind => ({
+    has: k => !!read.get(kind, sha256Hex(JSON.stringify(k))),
+    add: k => insert.run(kind, sha256Hex(JSON.stringify(k)), "1")
+  });
+  const map = (kind, decode, encode, write = update) => ({
+    get(k) {
+      const row = read.get(kind, k);
+      return row && decode(row.value);
+    },
+    set: (k, v) => write.run(kind, k, encode(v))
+  });
+  return {
+    usedNonces: seen("nonce"),
+    usedDigests: seen("digest"),
+    cumulativeSpend: map("token", BigInt, String),
+    cumulativeCapSpend: map("capability", BigInt, String),
+    entries: map("entry", JSON.parse, JSON.stringify, insert),
+    heads: map("head", JSON.parse, JSON.stringify),
+    observed: {
+      ...map("observed", JSON.parse, JSON.stringify, insert),
+      delete: key => db.prepare("DELETE FROM budget_state WHERE kind = 'observed' AND key = ?").run(key)
+    },
+    frozen: {
+      has: id => !!read.get("frozen", id),
+      add: id => update.run("frozen", id, "1")
+    },
+    recordFork
+  };
+}
+
 export class SacpCasDag {
   constructor(dbPath = ":memory:") {
     this.dbPath = dbPath;
@@ -312,8 +352,20 @@ export class SacpCasDag {
     if (String(modeRow?.journal_mode || "").toLowerCase() !== "wal") {
       this._execWithBusyRetry("PRAGMA journal_mode = WAL;");
     }
-    this._execWithBusyRetry("PRAGMA synchronous = NORMAL;");
+    this._execWithBusyRetry("PRAGMA synchronous = FULL;");
     this._execWithBusyRetry(`
+      -- Independent of DAG payload retention. A tombstone cannot free a debit.
+      CREATE TABLE IF NOT EXISTS budget_state (
+        kind TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        PRIMARY KEY(kind, key)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS budget_forks (
+        fork_id TEXT PRIMARY KEY,
+        evidence TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS streams (
         stream_id TEXT PRIMARY KEY,
         head_hash TEXT,
@@ -356,6 +408,45 @@ export class SacpCasDag {
         detected_at TEXT NOT NULL
       );
     `);
+  }
+
+  verifyAndCommit(args) {
+    return verifyUcanExecutionReceipt({ ...args, budgetLedger: this });
+  }
+
+  // Called only after signature and caveat checks. Acquire the writer lock
+  // before reading ANY balances, nonce history, or previous chain coordinates.
+  _checkAndCommitVerifiedInvocation(input) {
+    this._execWithBusyRetry("BEGIN IMMEDIATE");
+    try {
+      let fork;
+      const store = budgetStore(this.db, evidence => { fork = evidence; });
+      // The common ledger records authenticated observations on gaps and
+      // conflicts. Only an accepted invocation may write a head or debit.
+      const result = new ExecutionBudgetLedger(store)._checkAndCommitVerifiedInvocation(input);
+      if (fork) {
+        const evidence = JSON.stringify(fork);
+        this.db.prepare(`
+          INSERT INTO budget_forks(fork_id,evidence) VALUES (?,?)
+          ON CONFLICT(fork_id) DO NOTHING
+        `).run(sha256Hex(evidence), evidence);
+      }
+      this.db.exec("COMMIT");
+      return result;
+    } catch (err) {
+      if (this.db.isTransaction) this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  getBudgetHead(capScopeId) {
+    const row = this.db.prepare("SELECT value FROM budget_state WHERE kind = 'head' AND key = ?").get(capScopeId);
+    return row ? JSON.parse(row.value) : null;
+  }
+
+  listBudgetForks() {
+    return this.db.prepare("SELECT evidence FROM budget_forks ORDER BY rowid").all()
+      .map(row => JSON.parse(row.evidence));
   }
 
   getStreamHead(streamId) {

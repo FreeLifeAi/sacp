@@ -8,6 +8,7 @@ Licensed under the Apache License, Version 2.0 (see LICENSE).
 The Apache-2.0 license applies to the entire repository, including:
   - sacp/ (RFC 8949 canonical CBOR and strict IPLD DAG-CBOR codecs, standalone JUMBF/COSE superbox profile, CAWG 1.1 policy evaluation, SQLite WAL Compare-And-Swap causal DAG, manifest compatibility guard, experimental witness checkpoints, and protocol adapters)
   - verifier/ (zero-dependency offline WebCrypto browser verifier, local static HTTP server, and static WASM binary inspection script)
+  - examples/ (local capability budget demonstration)
   - tests/ (protocol conformance, adversarial regression, multi-process SQLite CAS contention, and headless browser suite)
   - evidence/ (deterministic test vectors and static WASM inspection receipts)
   - docs/ (profile and migration notes)

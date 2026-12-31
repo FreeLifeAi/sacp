@@ -1,6 +1,8 @@
-# SACP 0.1.3 stream and witness profile
+# SACP 0.1.4 stream and witness profile
 
-The portable unit remains a three-box SACP v1 JUMBF envelope. The optional checkpoint travels alongside a complete ordered prefix. It uses Node's built-in Ed25519 and SHA-256. The SQLite and portable readers share one lineage verifier. The browser verifies individual envelopes, capability receipts and simulated rover chains. It has no checkpoint reader.
+**Clock boundary.** `timestamp_iso` is solely an unverified signer claim. It never establishes wall-clock time without an independent witness checkpoint. A trusted, clocked witness can attest that it observed specific bytes by a given time. Even that cannot establish the exact instant of execution. A spend countersignature makes no time claim.
+
+The portable unit remains a three-box SACP v1 JUMBF envelope. The optional checkpoint travels alongside a complete ordered prefix. It uses Node's built-in Ed25519 and SHA-256. The SQLite and portable readers share one lineage verifier. The browser verifies individual envelopes, capability receipts and simulated rover chains. The browser reads [budget countersignatures](capability-budgets.md). The independent stream-time checkpoint below requires the Node reader.
 
 ## What to keep outside the stream
 
